@@ -44,6 +44,7 @@ It then installs `Pinchos.app` into `/Applications` (or `~/Applications` when `/
 Pin a release with `PINCHOS_VERSION=0.1.0`.
 Re-running the script upgrades in place.
 The script source is [`site/public/install.sh`](../../site/public/install.sh), served by the project site.
+Maintainers use the signed-release procedure in [release.md](release.md).
 
 ## Homebrew (unavailable until #15)
 

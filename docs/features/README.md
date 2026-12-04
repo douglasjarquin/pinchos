@@ -10,7 +10,7 @@ Read the index before driving the app, then use the matching feature file as the
 
 - Work from the repository root on macOS 14+ with a Swift toolchain that can build this package (`swift-tools-version: 5.10`).
 - `swift --version` should succeed. Pinchos is a menu-bar process, not a network service, so there is no readiness endpoint to poll.
-- `mise run verify` requires `git`, `mise`, and `swift`.
+- `mise run verify` requires `git`, `mise`, `swift`, `shellcheck`, and `ruby`.
 - Automated checks do not need a logged-in GUI session, Screen Recording permission, or a user's `~/.config/pinchos` file.
 - For live extra and menu proof, build `.build/release/pinchos` (`swift build -c release` or `mise run build`) and launch it with no arguments.
 - Point `XDG_CONFIG_HOME` at a scratch directory so the run does not touch `~/.config`, as in [`docs/manual-qa/0.1.0-evidence.md`](../manual-qa/0.1.0-evidence.md).

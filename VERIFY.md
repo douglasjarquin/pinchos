@@ -14,7 +14,7 @@ task_owner = "."
 timeout_seconds = 3600
 
 [requires]
-commands = ["git", "mise", "swift"]
+commands = ["git", "mise", "swift", "shellcheck", "ruby"]
 
 [freshness]
 inputs = ["Package.swift", "Sources"]
@@ -24,6 +24,7 @@ outputs = [".build/release/pinchos"]
 ## Setup
 
 macOS 14+ with a Swift toolchain that can build this package (`swift-tools-version: 5.10`).
+Install `shellcheck` and `ruby` for the release workflow guard tests; both are available through Homebrew, and CI installs `shellcheck` before running `swift test`.
 
 Optional: install [mise](https://mise.jdx.dev) and run `mise install` if you want the tasks in `mise.toml` (Node 24 and Aube 2.1 are pinned there for the site only).
 
