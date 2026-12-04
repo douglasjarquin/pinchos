@@ -107,6 +107,27 @@ final class ManagedItemLifecycleTests: XCTestCase {
     // MARK: - Update
 
     @MainActor
+    func testConfigurationRevisionAdvancesAgainWhenUpdateAndRemovalCommit() async {
+        let item = makeItem(config: config(run: "printf old"))
+        let initialRevision = item.configurationRevision
+
+        await item.prepareUpdate(config: config(run: "printf new"))
+        let preparedUpdateRevision = item.configurationRevision
+        item.commitPreparedUpdate()
+        let committedUpdateRevision = item.configurationRevision
+
+        XCTAssertGreaterThan(preparedUpdateRevision, initialRevision)
+        XCTAssertGreaterThan(committedUpdateRevision, preparedUpdateRevision)
+
+        await item.prepareRemoval()
+        let preparedRemovalRevision = item.configurationRevision
+        item.commitRemoval()
+
+        XCTAssertGreaterThan(preparedRemovalRevision, committedUpdateRevision)
+        XCTAssertGreaterThan(item.configurationRevision, preparedRemovalRevision)
+    }
+
+    @MainActor
     func testRefreshDuringPreparedUpdateIsDroppedAndRefreshAfterCommitRunsNewConfig() async throws {
         let item = makeItem(config: config(run: touching("old", output: "old")))
 

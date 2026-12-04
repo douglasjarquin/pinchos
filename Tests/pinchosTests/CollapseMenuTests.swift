@@ -8,7 +8,12 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
     private var pendingConfig: ItemConfig?
     private var runtimeSnapshotStartWaiter: CheckedContinuation<Void, Never>?
     private var runtimeSnapshotRelease: CheckedContinuation<Void, Never>?
+    private var prepareRemovalStartWaiter: CheckedContinuation<Void, Never>?
+    private var prepareRemovalRelease: CheckedContinuation<Void, Never>?
+    private var prepareRemovalStarted = false
+    var blocksPrepareRemoval = false
     private(set) var config: ItemConfig
+    private(set) var configurationRevision: UInt64 = 0
     private(set) var isVisible: Bool
     private(set) var statusItemVisible = false
     var blocksRuntimeSnapshot = false
@@ -38,17 +43,45 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
     }
 
     func prepareUpdate(config: ItemConfig, deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
         pendingConfig = config
     }
 
     func commitPreparedUpdate() {
+        configurationRevision &+= 1
         config = pendingConfig!
         pendingConfig = nil
         isVisible = true
     }
 
-    func prepareRemoval(deadline: ContinuousClock.Instant) async {}
-    func commitRemoval() {}
+    func prepareRemoval(deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
+        if blocksPrepareRemoval {
+            blocksPrepareRemoval = false
+            prepareRemovalStarted = true
+            prepareRemovalStartWaiter?.resume()
+            prepareRemovalStartWaiter = nil
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                prepareRemovalRelease = continuation
+            }
+        }
+    }
+
+    func waitForPrepareRemovalStart() async {
+        if prepareRemovalStarted { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            prepareRemovalStartWaiter = continuation
+        }
+    }
+
+    func releasePrepareRemoval() {
+        prepareRemovalRelease?.resume()
+        prepareRemovalRelease = nil
+    }
+
+    func commitRemoval() {
+        configurationRevision &+= 1
+    }
     func tearDown(deadline: ContinuousClock.Instant) async {}
 
     func runnerSnapshot() async -> CommandRunnerSnapshot {
@@ -93,6 +126,7 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
     }
 
     func menuRowSnapshot(at index: Int) async -> CommandRunnerSnapshot? { nil }
+    func menuRowSnapshot(at index: Int, expecting token: AnyObject) async -> CommandRunnerSnapshot? { nil }
     func menuRowActionToken(at index: Int) -> AnyObject? { nil }
     func invokeMenuRow(at index: Int, expecting token: AnyObject) {}
     private let refreshToken = NSObject()
@@ -408,7 +442,7 @@ final class CollapseMenuTests: XCTestCase {
 
         await controller.shutdown()
         item.releaseRuntimeSnapshot()
-        await menuTask.value
+        _ = await menuTask.value
 
         XCTAssertEqual(host.removed, 1)
         XCTAssertEqual(host.presented, 0)
@@ -435,8 +469,40 @@ final class CollapseMenuTests: XCTestCase {
 
         await controller.apply(config: PinchosConfig(items: [command("beta")]))
         item.releaseRuntimeSnapshot()
-        await menuTask.value
+        _ = await menuTask.value
 
+        XCTAssertEqual(host.presented, 0)
+    }
+
+    func testCollapsedMenuDiscardsRemovalCommittedDuringPrepareSettlement() async throws {
+        let factory = CollapseFakeFactory()
+        let host = CollapseFakeStatusItemHost()
+        let controller = makeController(factory: factory, host: host)
+        addTeardownBlock { @MainActor in await controller.shutdown() }
+
+        await controller.apply(config: PinchosConfig(items: [command("alpha")]))
+        let menu = await controller.makeLifecycleMenu(forManagedItem: factory.created[0])
+        let collapse = try XCTUnwrap(menu.items.first(where: { $0.title == "Collapse Pinchos" }))
+        XCTAssertTrue(NSApplication.shared.sendAction(collapse.action!, to: collapse.target, from: collapse))
+
+        let item = factory.created[0]
+        item.blocksRuntimeSnapshot = true
+        item.blocksPrepareRemoval = true
+        let applyTask = Task { @MainActor in
+            await controller.apply(config: PinchosConfig(items: []))
+        }
+        await item.waitForPrepareRemovalStart()
+        let menuTask = try XCTUnwrap(controller.requestCollapsedMenu())
+        await item.waitForRuntimeSnapshotStart()
+
+        item.releasePrepareRemoval()
+        await applyTask.value
+        XCTAssertEqual(item.configurationRevision, 2, "prepare and commit must be distinct revision steps")
+        item.releaseRuntimeSnapshot()
+        let build = await menuTask.value
+
+        XCTAssertFalse(build.isCurrent)
+        XCTAssertTrue(build.menu.items.isEmpty)
         XCTAssertEqual(host.presented, 0)
     }
 }

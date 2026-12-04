@@ -61,6 +61,7 @@ final class ManagedItem: ManagedItemLifecycle {
     private let now: () -> Date
     private var lifecycle: Lifecycle = .live
     private var configurationGeneration = 0
+    private var configurationRevisionValue: UInt64 = 0
     /// Replaced whenever a commit swaps the primary source or the menu rows,
     /// so a Refresh Now from a menu built before that commit is rejected.
     private var refreshSources = RefreshSourcesToken()
@@ -143,6 +144,8 @@ final class ManagedItem: ManagedItemLifecycle {
         if case .retired = lifecycle { return true }
         return false
     }
+
+    var configurationRevision: UInt64 { configurationRevisionValue }
 
     private struct PendingUpdate {
         let commandConfig: CommandItemConfig
@@ -249,6 +252,7 @@ final class ManagedItem: ManagedItemLifecycle {
         deadline: ContinuousClock.Instant = LifecycleDeadline.makeInstant()
     ) async {
         guard isLive else { return }
+        configurationRevisionValue &+= 1
         lifecycle = .preparingUpdate
         let newCommandConfig = config
 
@@ -388,6 +392,7 @@ final class ManagedItem: ManagedItemLifecycle {
 
     func commitPreparedUpdate() {
         guard case .updateReady(let pendingUpdate) = lifecycle else { return }
+        configurationRevisionValue &+= 1
         // The item stays in `updateReady` until the new configuration is fully
         // installed. `requestMenuRowRefresh` no-ops until `.live`, so new or
         // changed cached rows are requested after that flip. A retained cached
@@ -470,6 +475,7 @@ final class ManagedItem: ManagedItemLifecycle {
         case .preparingRemoval, .retired:
             return
         }
+        configurationRevisionValue &+= 1
         configurationGeneration &+= 1
         cancelRefreshTimer()
         cancelMenuRowTimers()
@@ -510,6 +516,7 @@ final class ManagedItem: ManagedItemLifecycle {
 
     func commitRemoval() {
         guard case .preparingRemoval = lifecycle else { return }
+        configurationRevisionValue &+= 1
         lifecycle = .retired
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
@@ -1097,6 +1104,17 @@ final class ManagedItem: ManagedItemLifecycle {
         guard menuRows.indices.contains(index),
             menuRows[index].action != nil,
             let menuRowRunner = menuRowRunners[index]
+        else {
+            return nil
+        }
+        return await menuRowRunner.snapshot()
+    }
+
+    func menuRowSnapshot(at index: Int, expecting token: AnyObject) async -> CommandRunnerSnapshot? {
+        guard menuRows.indices.contains(index),
+            menuRows[index].action != nil,
+            let menuRowRunner = menuRowRunners[index],
+            menuRowRunner === token
         else {
             return nil
         }
