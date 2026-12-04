@@ -75,6 +75,94 @@ private final class FIFOWatchdog: @unchecked Sendable {
     }
 }
 
+private actor FairRunRecorder {
+    private var startOrder: [Int] = []
+    private var activeIndexes: Set<Int> = []
+    private var maxActiveCount = 0
+    private var releasedIndexes: Set<Int> = []
+    private var releaseContinuations: [Int: [CheckedContinuation<Void, Never>]] = [:]
+
+    func start(_ index: Int) {
+        startOrder.append(index)
+        activeIndexes.insert(index)
+        maxActiveCount = max(maxActiveCount, activeIndexes.count)
+    }
+
+    func waitForRelease(_ index: Int) async {
+        guard !releasedIndexes.contains(index) else { return }
+        await withCheckedContinuation { continuation in
+            releaseContinuations[index, default: []].append(continuation)
+        }
+    }
+
+    func finish(_ index: Int) {
+        activeIndexes.remove(index)
+    }
+
+    func release(_ index: Int) {
+        releasedIndexes.insert(index)
+        let continuations = releaseContinuations.removeValue(forKey: index) ?? []
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
+    func isActive(_ index: Int) -> Bool {
+        activeIndexes.contains(index)
+    }
+
+    func order() -> [Int] {
+        startOrder
+    }
+
+    func maxActive() -> Int {
+        maxActiveCount
+    }
+}
+
+private actor FairCommandRunner: CommandSourceRunner {
+    private let index: Int
+    private let recorder: FairRunRecorder
+    private var lastExecution: CommandExecution?
+
+    init(index: Int, recorder: FairRunRecorder) {
+        self.index = index
+        self.recorder = recorder
+    }
+
+    func runIfIdle() async -> CommandRunOutcome {
+        await recorder.start(index)
+        await recorder.waitForRelease(index)
+        let output = "ok-\(index)\n"
+        let execution = CommandExecution(
+            terminalReason: .exited(code: 0),
+            stdout: output,
+            stderr: "",
+            stdoutBytesRead: output.utf8.count,
+            stderrBytesRead: 0,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            duration: 0
+        )
+        lastExecution = execution
+        await recorder.finish(index)
+        return .completed(execution)
+    }
+
+    func awaitSettledExecution() async -> CommandExecution? {
+        lastExecution
+    }
+
+    func cancelActive() async {
+        await recorder.release(index)
+    }
+
+    func snapshot() async -> CommandRunnerSnapshot {
+        let running = await recorder.isActive(index)
+        return CommandRunnerSnapshot(isRunning: running, lastExecution: lastExecution, skippedRefreshes: 0)
+    }
+}
+
 private final class TestPerfClock: @unchecked Sendable {
     var date: Date
 
@@ -413,12 +501,13 @@ final class PerformanceInvariantTests: XCTestCase {
     }
 
     func testFairBoundedConcurrencyCapsExactInvocations() async throws {
-        let root = try scratchRoot()
-        let activeDir = root.appendingPathComponent("active", isDirectory: true)
-        try FileManager.default.createDirectory(at: activeDir, withIntermediateDirectories: true)
-        let log = root.appendingPathComponent("runs.log")
         let scheduler = CommandScheduler(maxActiveSessions: 2)
-        let factory = HeadlessManagedItemFactory(scheduler: scheduler)
+        let recorder = FairRunRecorder()
+        let sourceRegistry = CommandSourceRegistry()
+        let factory = HeadlessManagedItemFactory(
+            scheduler: scheduler,
+            sourceRegistry: sourceRegistry
+        )
         let controller = makeController(
             "/tmp/pinchos-129-fair.toml",
             scheduler: scheduler,
@@ -426,24 +515,37 @@ final class PerformanceInvariantTests: XCTestCase {
         )
         addTeardownBlock { @MainActor in await controller.shutdown() }
 
-        let releaseDir = root.appendingPathComponent("release", isDirectory: true)
-        try FileManager.default.createDirectory(at: releaseDir, withIntermediateDirectories: true)
-        let items = (0..<5).map { index in
-            ItemConfig(
-                name: "item-\(index)",
-                run: fairCommand(activeDir: activeDir, log: log, index: index, releaseDir: releaseDir),
-                interval: .manual
+        var items: [ItemConfig] = []
+        var sourceLeases: [CommandSourceLease] = []
+        for index in 0..<5 {
+            let command = "fair-invocation-\(index)-\(UUID().uuidString)"
+            let configuration = CommandSourceConfiguration(
+                command: command,
+                timeout: CommandItemConfig.defaultTimeout,
+                refreshPolicy: .manual
             )
+            sourceLeases.append(sourceRegistry.acquire(
+                configuration: configuration,
+                scheduler: scheduler,
+                runner: FairCommandRunner(index: index, recorder: recorder)
+            ))
+            items.append(ItemConfig(
+                name: "item-\(index)",
+                run: command,
+                interval: .manual
+            ))
         }
+
         // Prepend so each addition is a native left-edge insert (no full rebuild
         // that would cancel the items already holding permits).
         var applied: [ItemConfig] = []
         for (index, item) in items.enumerated() {
             applied.insert(item, at: 0)
             await controller.apply(config: PinchosConfig(items: applied))
+            sourceRegistry.release(sourceLeases[index])
             if index < 2 {
                 let started = await waitUntil {
-                    self.fairnessRecords(log).contains { $0.index == index }
+                    await recorder.order() == Array(0...index)
                 }
                 XCTAssertTrue(started, "item \(index) never acquired a running slot")
             } else {
@@ -454,40 +556,35 @@ final class PerformanceInvariantTests: XCTestCase {
                 XCTAssertTrue(queued, "item \(index) was not queued FIFO behind the two running slots")
             }
         }
-        var records = fairnessRecords(log)
-        XCTAssertEqual(records.map(\.index), [0, 1], "only the first two enqueued items should be running")
-        XCTAssertLessThanOrEqual(records.map(\.live).max() ?? 0, 2)
-        XCTAssertTrue(records.map(\.live).contains(2), "cap of 2 never overlapped; fairness is unproven")
+        var startOrder = await recorder.order()
+        XCTAssertEqual(startOrder, [0, 1], "only the first two enqueued items should be running")
+        let peakActive = await recorder.maxActive()
+        XCTAssertEqual(peakActive, 2, "cap of 2 never overlapped; fairness is unproven")
 
-        func releaseIndex(_ index: Int) throws {
-            try "go".write(
-                to: releaseDir.appendingPathComponent("\(index)"),
-                atomically: true,
-                encoding: .utf8
-            )
-        }
-        try releaseIndex(0)
-        var nextStarted = await waitUntil { self.fairnessRecords(log).map(\.index) == [0, 1, 2] }
-        XCTAssertTrue(nextStarted, "releasing item 0 did not start queued item 2")
-        try releaseIndex(1)
-        nextStarted = await waitUntil { self.fairnessRecords(log).map(\.index) == [0, 1, 2, 3] }
-        XCTAssertTrue(nextStarted, "releasing item 1 did not start queued item 3")
-        try releaseIndex(2)
-        nextStarted = await waitUntil { self.fairnessRecords(log).map(\.index) == [0, 1, 2, 3, 4] }
-        XCTAssertTrue(nextStarted, "releasing item 2 did not start queued item 4")
-        try releaseIndex(3)
-        try releaseIndex(4)
+        await recorder.release(0)
+        var nextStarted = await waitUntil { await recorder.order() == [0, 1, 2] }
+        XCTAssertTrue(nextStarted, "releasing item 0 did not hand its permit to queued item 2")
+        await recorder.release(1)
+        nextStarted = await waitUntil { await recorder.order() == [0, 1, 2, 3] }
+        XCTAssertTrue(nextStarted, "releasing item 1 did not hand its permit to queued item 3")
+        await recorder.release(2)
+        nextStarted = await waitUntil { await recorder.order() == [0, 1, 2, 3, 4] }
+        XCTAssertTrue(nextStarted, "releasing item 2 did not hand its permit to queued item 4")
+        await recorder.release(3)
+        await recorder.release(4)
 
         let allRan = await waitUntil(timeout: 8) {
             let diagnostics = await scheduler.diagnostics()
-            return self.fairnessRecords(log).count == 5
+            let order = await recorder.order()
+            return order.count == 5
                 && diagnostics.activeSessions == 0
                 && diagnostics.queuedSessions == 0
         }
         XCTAssertTrue(allRan)
-        records = fairnessRecords(log)
-        XCTAssertEqual(records.map(\.index), [0, 1, 2, 3, 4], "queued waiters must start in FIFO enqueue order")
-        XCTAssertLessThanOrEqual(records.map(\.live).max() ?? 0, 2)
+        startOrder = await recorder.order()
+        XCTAssertEqual(startOrder, [0, 1, 2, 3, 4], "queued waiters must start exactly once in FIFO enqueue order")
+        let finalPeakActive = await recorder.maxActive()
+        XCTAssertLessThanOrEqual(finalPeakActive, 2)
         let diagnostics = await scheduler.diagnostics()
         XCTAssertEqual(diagnostics.activeSessions, 0)
         XCTAssertEqual(diagnostics.queuedSessions, 0)
@@ -775,28 +872,6 @@ final class PerformanceInvariantTests: XCTestCase {
         count=$(wc -l < '\(log.path)' | tr -d ' '); \
         if [ "$count" -eq 1 ]; then printf '\(output)'; else exit 1; fi
         """
-    }
-
-    private func fairCommand(activeDir: URL, log: URL, index: Int, releaseDir: URL) -> String {
-        let slot = activeDir.appendingPathComponent("\(index).slot")
-        let release = releaseDir.appendingPathComponent("\(index)")
-        return """
-        printf x > '\(slot.path)'; \
-        live=$(ls '\(activeDir.path)'/*.slot 2>/dev/null | wc -l | tr -d ' '); \
-        printf '%s %s\\n' "$live" '\(index)' >> '\(log.path)'; \
-        while [ ! -f '\(release.path)' ]; do sleep 0.05; done; \
-        rm -f '\(slot.path)'; \
-        printf ok-\(index)
-        """
-    }
-
-    private func fairnessRecords(_ url: URL) -> [(live: Int, index: Int)] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else { return [] }
-        return text.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
-            let parts = line.split(whereSeparator: { $0.isWhitespace })
-            guard parts.count >= 2, let live = Int(parts[0]), let index = Int(parts[1]) else { return nil }
-            return (live, index)
-        }
     }
 
     private func blockOnFIFO(_ fifo: URL, started: URL, output: String) -> String {

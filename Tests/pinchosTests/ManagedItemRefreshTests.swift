@@ -881,13 +881,12 @@ final class ManagedItemRefreshTests: XCTestCase {
         )
 
         item.refreshNow()
-        let first = await waitUntil {
-            await item.runtimeSnapshot().fullOutput == "good" && item.menuRowValue(at: 0) == "good"
-        }
-        XCTAssertTrue(first)
         await item.awaitPrimaryRefreshForTesting()
         let idleAfterSuccess = await waitForMenuRowIdle(item)
         XCTAssertTrue(idleAfterSuccess)
+        let snapshot = await item.runtimeSnapshot()
+        XCTAssertEqual(snapshot.fullOutput, "good")
+        XCTAssertEqual(item.menuRowValue(at: 0), "good")
         XCTAssertEqual(lineCount(log), 1)
 
         clock.date = clock.date.addingTimeInterval(61)

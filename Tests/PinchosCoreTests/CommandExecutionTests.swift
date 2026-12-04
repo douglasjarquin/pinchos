@@ -467,22 +467,51 @@ final class CommandExecutionTests: XCTestCase {
     }
 
     func testCancelActiveCompletesWhenFinishActiveRunRacesTeardown() async throws {
-        let childPIDURL = temporaryURL("cancel-race-child")
-        defer { try? FileManager.default.removeItem(at: childPIDURL) }
-        let command = "trap '' TERM; (trap '' TERM; while :; do sleep 1; done) & child=$!; printf '%s' \"$child\" > '\(childPIDURL.path)'; wait \"$child\""
-        let runner = CommandRunner(command: command, timeout: 30, maxOutputBytes: 64)
+        let readinessURL = temporaryURL("cancel-race-ready")
+        defer { try? FileManager.default.removeItem(at: readinessURL) }
+        guard mkfifo(readinessURL.path, 0o600) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "mkfifo \(readinessURL.path) failed"
+            ])
+        }
+        let readinessFD = Darwin.open(readinessURL.path, O_RDONLY | O_NONBLOCK)
+        guard readinessFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "open \(readinessURL.path) failed"
+            ])
+        }
+        defer { close(readinessFD) }
 
-        let runTask = Task { await runner.runIfIdle() }
-        let childPID = try await waitForPID(at: childPIDURL)
+        let command = "trap '' TERM; (trap '' TERM; while :; do sleep 1; done) & child=$!; printf '%s\\n' \"$child\" > '\(readinessURL.path)'; wait \"$child\""
+        let runner = CommandRunner(command: command, timeout: 30, maxOutputBytes: 64)
+        let started = await runner.beginIfIdle()
+        XCTAssertTrue(started)
+        let finishTask = Task { await runner.finishActiveRun() }
+        var childPID: Int32?
+        defer {
+            if let childPID {
+                _ = kill(childPID, SIGKILL)
+                _ = waitUntilGone(childPID)
+            }
+        }
+
+        do {
+            childPID = try await waitForPID(readingFrom: readinessFD)
+        } catch {
+            await runner.cancelActive()
+            _ = await finishTask.value
+            throw error
+        }
+        let pid = try XCTUnwrap(childPID)
         let cancellationTask = Task { await runner.cancelActive() }
-        let outcome = await runTask.value
+        let outcome = await finishTask.value
         await cancellationTask.value
 
         guard case .completed(let execution) = outcome else {
             return XCTFail("expected a completed cancellation, got \(outcome)")
         }
         XCTAssertEqual(execution.terminalReason, .cancelled)
-        XCTAssertTrue(waitUntilGone(childPID), "teardown left child process \(childPID) alive")
+        XCTAssertTrue(waitUntilGone(pid), "teardown left child process \(pid) alive")
         let snapshot = await runner.snapshot()
         XCTAssertFalse(snapshot.isRunning)
     }
@@ -805,6 +834,35 @@ final class CommandExecutionTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         throw NSError(domain: "CommandExecutionTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "timed out waiting for \(url.path)"])
+    }
+
+    private func waitForPID(readingFrom fileDescriptor: Int32) async throws -> Int32 {
+        let deadline = Date().addingTimeInterval(10)
+        var bytes: [UInt8] = []
+        var buffer = [UInt8](repeating: 0, count: 64)
+        while Date() < deadline {
+            let count = Darwin.read(fileDescriptor, &buffer, buffer.count)
+            if count > 0 {
+                bytes.append(contentsOf: buffer.prefix(count))
+                if let newline = bytes.firstIndex(of: 10) {
+                    let text = String(decoding: bytes[..<newline], as: UTF8.self)
+                    if let pid = Int32(text) {
+                        return pid
+                    }
+                    throw NSError(domain: "CommandExecutionTests", code: 4, userInfo: [
+                        NSLocalizedDescriptionKey: "malformed readiness pid \(text)"
+                    ])
+                }
+            } else if count < 0 && errno != EAGAIN && errno != EINTR {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                    NSLocalizedDescriptionKey: "readiness fifo read failed"
+                ])
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        throw NSError(domain: "CommandExecutionTests", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "timed out waiting for command readiness"
+        ])
     }
 
     private func waitUntilGone(_ pid: Int32) -> Bool {
