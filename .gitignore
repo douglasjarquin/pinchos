@@ -8,3 +8,6 @@
 .no-mistakes/evidence/
 .omo/
 .artifacts/
+
+# Compound Engineering machine-local overrides.
+.compound-engineering/*.local.yaml
