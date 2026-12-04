@@ -72,6 +72,14 @@ final class ManagedItem: ManagedItemLifecycle {
     private var lastAttemptedAt: Date?
     private var lastUpdatedAt: Date?
     private var lastSuccessfulTitle: String?
+    /// Settle revision of the newest cache entry this item has painted.
+    /// Revisions are monotonic within one source; a replacement source starts
+    /// this ordering domain over in `commitPreparedUpdate`.
+    private var lastPaintedPrimarySettledRevision: UInt64 = 0
+    /// Incremented when a commit replaces the primary source. Snapshot
+    /// readers capture it with the source cache so a resumed read from the
+    /// prior source cannot enter the replacement's revision domain.
+    private var primaryPaintDomainGeneration: UInt64 = 0
     private(set) var renderedAccessibilityLabel = "unavailable"
     private var statusItemSuppressed = false
 
@@ -88,6 +96,12 @@ final class ManagedItem: ManagedItemLifecycle {
     /// submenu rows and painted. Tests hold it to land a Refresh Now or tick inside that
     /// presentation tail deterministically. Production code leaves it `nil`.
     var primaryRefreshTailTestGate: (() async -> Void)?
+
+    /// Test-only seam awaited after a non-flight runtime snapshot has read the
+    /// source cache, before adopting or painting it. Tests hold it to commit a
+    /// newer primary flight in that suspension window deterministically.
+    /// Production code leaves it `nil`.
+    var runtimeSnapshotTestGate: (() async -> Void)?
 
     /// Count of paints `settleRefreshFlight` has rendered, so tests can prove
     /// each exit path from a flight ends with exactly one settle paint.
@@ -382,6 +396,10 @@ final class ManagedItem: ManagedItemLifecycle {
         // next menu open. Retained rows that already have a cache are seeded.
         commandConfig = pendingUpdate.commandConfig
         if let primarySource = pendingUpdate.primarySource {
+            if primarySource !== self.primarySource {
+                lastPaintedPrimarySettledRevision = 0
+                primaryPaintDomainGeneration &+= 1
+            }
             self.primarySource = primarySource
             primarySourceLease = pendingUpdate.primarySourceLease!
         }
@@ -855,12 +873,32 @@ final class ManagedItem: ManagedItemLifecycle {
     /// Returns whether it painted.
     @discardableResult
     private func updatePresentation(flightID: UInt64? = nil) async -> Bool {
-        let runnerSnapshot = await primarySource.runnerSnapshot()
-        let cached = await primarySource.snapshot()
+        let source = primarySource
+        let paintDomain = primaryPaintDomainGeneration
+        let runnerSnapshot = await source.runnerSnapshot()
+        let cached = await source.snapshot()
         guard !isRetired else { return false }
         if let flightID, flightID != nextRefreshFlightID { return false }
+        return adoptAndRenderPresentation(runnerSnapshot, cached: cached, paintDomain: paintDomain)
+    }
+
+    /// Adopts and paints a source snapshot only when it still belongs to the
+    /// current primary paint domain and its settled order is not behind a
+    /// cache entry this item has already painted. Non-flight callers can
+    /// suspend after reading the cache; without these ordering checks a
+    /// resumed snapshot could move presentation back across a source
+    /// replacement or a newer flight's committed settle.
+    @discardableResult
+    private func adoptAndRenderPresentation(
+        _ runnerSnapshot: CommandRunnerSnapshot,
+        cached: CachedValue,
+        paintDomain: UInt64
+    ) -> Bool {
+        guard paintDomain == primaryPaintDomainGeneration else { return false }
+        guard cached.settledRevision >= lastPaintedPrimarySettledRevision else { return false }
         adoptCachedValue(cached)
         renderPresentation(makeRuntimeSnapshot(runnerSnapshot, cached: cached))
+        lastPaintedPrimarySettledRevision = cached.settledRevision
         return true
     }
 
@@ -927,12 +965,15 @@ final class ManagedItem: ManagedItemLifecycle {
     }
 
     func runtimeSnapshot() async -> ItemRuntimeSnapshot {
-        let runnerSnapshot = await primarySource.runnerSnapshot()
-        let cached = await primarySource.snapshot()
-        adoptCachedValue(cached)
-        let snapshot = makeRuntimeSnapshot(runnerSnapshot, cached: cached)
-        renderPresentation(snapshot)
-        return snapshot
+        let source = primarySource
+        let paintDomain = primaryPaintDomainGeneration
+        let runnerSnapshot = await source.runnerSnapshot()
+        let cached = await source.snapshot()
+        if let gate = runtimeSnapshotTestGate {
+            await gate()
+        }
+        _ = adoptAndRenderPresentation(runnerSnapshot, cached: cached, paintDomain: paintDomain)
+        return makeRuntimeSnapshot(runnerSnapshot, cached: cached)
     }
 
     func runnerSnapshot() async -> CommandRunnerSnapshot {

@@ -276,6 +276,74 @@ final class ManagedItemRefreshTests: XCTestCase {
         XCTAssertEqual(snapshot.skippedRefreshes, 0, "the tail request was recorded as skipped")
     }
 
+    /// Issue #215: a menu-build runtime snapshot is not part of a refresh
+    /// flight. If it is suspended after reading an older cache entry, it must
+    /// not repaint that value after a newer flight has committed and painted.
+    @MainActor
+    func testNonFlightSnapshotCannotRepaintOlderValueAfterNewerFlight() async throws {
+        let log = path("non-flight.log")
+        let command = "printf 'x\n' >> '\(log.path)'; wc -l < '\(log.path)' | tr -d '[:space:]'"
+        let item = makeItem(config: ItemConfig(name: "item", run: command, interval: .manual))
+        await item.refreshPrimaryForTesting()
+        XCTAssertEqual(item.renderedAccessibilityLabel, "1, fresh")
+
+        let gate = RefreshTailLatch()
+        item.runtimeSnapshotTestGate = { await gate.wait() }
+        let snapshot = Task { await item.runtimeSnapshot() }
+        let held = await waitUntil { await gate.arrivals == 1 }
+        XCTAssertTrue(held, "snapshot never reached the gate")
+        guard held else {
+            await gate.open()
+            return
+        }
+
+        await item.refreshPrimaryForTesting()
+        XCTAssertEqual(lineCount(log), 2)
+        XCTAssertEqual(item.renderedAccessibilityLabel, "2, fresh")
+
+        await gate.open()
+        _ = await snapshot.value
+        XCTAssertEqual(item.renderedAccessibilityLabel, "2, fresh")
+    }
+
+    /// Review of #215: replacing the primary command starts a new settled-
+    /// revision domain. A runtime snapshot that already copied the old
+    /// source's cache must not paint that higher revision after the reset;
+    /// otherwise the replacement source's first settles are rejected while
+    /// the bar keeps showing the previous command's output.
+    @MainActor
+    func testSnapshotFromReplacedSourceCannotStealNewSourcePaintDomain() async throws {
+        let oldLog = path("source-replacement-old.log")
+        let newLog = path("source-replacement-new.log")
+        let oldCommand = counting(oldLog, output: "old")
+        let newCommand = counting(newLog, output: "new")
+        let item = makeItem(config: ItemConfig(name: "item", run: oldCommand, interval: .manual))
+        await item.refreshPrimaryForTesting()
+        await item.refreshPrimaryForTesting()
+        XCTAssertEqual(lineCount(oldLog), 2)
+        XCTAssertEqual(item.renderedAccessibilityLabel, "old, fresh")
+
+        let gate = RefreshTailLatch()
+        item.runtimeSnapshotTestGate = { await gate.wait() }
+        let snapshot = Task { await item.runtimeSnapshot() }
+        let held = await waitUntil { await gate.arrivals == 1 }
+        XCTAssertTrue(held, "snapshot never reached the gate")
+        guard held else {
+            await gate.open()
+            return
+        }
+
+        await item.prepareUpdate(config: ItemConfig(name: "item", run: newCommand, interval: .manual))
+        item.commitPreparedUpdate()
+        await item.awaitPresentationUpdateForTesting()
+        await gate.open()
+        _ = await snapshot.value
+
+        await item.refreshPrimaryForTesting()
+        XCTAssertEqual(lineCount(newLog), 1)
+        XCTAssertEqual(item.renderedAccessibilityLabel, "new, fresh")
+    }
+
     /// Review of #206: an older flight whose tail resumes after a newer
     /// flight published must not restore its older value into a submenu row
     /// that shares the primary source.
