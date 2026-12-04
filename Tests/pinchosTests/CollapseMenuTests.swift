@@ -9,6 +9,7 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
     private var runtimeSnapshotStartWaiter: CheckedContinuation<Void, Never>?
     private var runtimeSnapshotRelease: CheckedContinuation<Void, Never>?
     private(set) var config: ItemConfig
+    private(set) var configurationRevision: UInt64 = 0
     private(set) var isVisible: Bool
     private(set) var statusItemVisible = false
     var blocksRuntimeSnapshot = false
@@ -38,6 +39,7 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
     }
 
     func prepareUpdate(config: ItemConfig, deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
         pendingConfig = config
     }
 
@@ -47,7 +49,9 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
         isVisible = true
     }
 
-    func prepareRemoval(deadline: ContinuousClock.Instant) async {}
+    func prepareRemoval(deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
+    }
     func commitRemoval() {}
     func tearDown(deadline: ContinuousClock.Instant) async {}
 
@@ -93,6 +97,7 @@ private final class CollapseFakeItem: ManagedItemLifecycle {
     }
 
     func menuRowSnapshot(at index: Int) async -> CommandRunnerSnapshot? { nil }
+    func menuRowSnapshot(at index: Int, expecting token: AnyObject) async -> CommandRunnerSnapshot? { nil }
     func menuRowActionToken(at index: Int) -> AnyObject? { nil }
     func invokeMenuRow(at index: Int, expecting token: AnyObject) {}
     private let refreshToken = NSObject()

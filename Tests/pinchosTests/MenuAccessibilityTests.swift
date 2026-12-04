@@ -6,6 +6,7 @@ import XCTest
 @MainActor
 private final class AccessibilityFakeItem: ManagedItemLifecycle {
     private(set) var config: ItemConfig
+    private(set) var configurationRevision: UInt64 = 0
     var iconDiagnosticNote: String?
     private(set) var isVisible = true
     var runtimeSnapshotValue: ItemRuntimeSnapshot?
@@ -24,10 +25,13 @@ private final class AccessibilityFakeItem: ManagedItemLifecycle {
     func activate() { isVisible = true }
     func setStatusItemVisible(_ visible: Bool) {}
     func prepareUpdate(config: ItemConfig, deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
         self.config = config
     }
     func commitPreparedUpdate() {}
-    func prepareRemoval(deadline: ContinuousClock.Instant) async {}
+    func prepareRemoval(deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
+    }
     func commitRemoval() {}
     func tearDown(deadline: ContinuousClock.Instant) async {}
 
@@ -74,6 +78,11 @@ private final class AccessibilityFakeItem: ManagedItemLifecycle {
     func menuRowSnapshot(at index: Int) async -> CommandRunnerSnapshot? {
         guard menuRowSnapshotValues.indices.contains(index) else { return nil }
         return menuRowSnapshotValues[index]
+    }
+
+    func menuRowSnapshot(at index: Int, expecting token: AnyObject) async -> CommandRunnerSnapshot? {
+        guard token === actionToken else { return nil }
+        return await menuRowSnapshot(at: index)
     }
 
     private let actionToken = NSObject()

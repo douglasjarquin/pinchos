@@ -8,6 +8,7 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     private let eventLog: EventLog
     private var pendingConfig: ItemConfig?
     private(set) var config: ItemConfig
+    private(set) var configurationRevision: UInt64 = 0
     var iconDiagnosticNote: String?
     private(set) var isVisible: Bool
     let initiallyVisible: Bool
@@ -15,6 +16,11 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     var runtimeSnapshotValue: ItemRuntimeSnapshot?
     var menuRowSnapshotValues: [CommandRunnerSnapshot?] = []
     var menuRowRuntimeSnapshotValues: [Int: ItemRuntimeSnapshot] = [:]
+    var blocksMenuRowSnapshot = false
+    private var menuRowSnapshotStartWaiter: CheckedContinuation<Void, Never>?
+    private var menuRowSnapshotRelease: CheckedContinuation<Void, Never>?
+    private var menuRowSnapshotStarted = false
+    private(set) var menuRowSnapshotCalls: [Int] = []
     /// When set, `prepareUpdate`/`prepareRemoval` sleep for this duration
     /// after logging, letting tests prove operations across many fake items
     /// are fired and awaited concurrently (bounded by the slowest one) under
@@ -46,6 +52,7 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     func setStatusItemVisible(_ visible: Bool) {}
 
     func prepareUpdate(config: ItemConfig, deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
         pendingConfig = config
         eventLog.append("prepare-update:\(config.name)")
         if let settlementDelay {
@@ -61,6 +68,7 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     }
 
     func prepareRemoval(deadline: ContinuousClock.Instant) async {
+        configurationRevision &+= 1
         eventLog.append("prepare-removal:\(config.name)")
         if let settlementDelay {
             try? await Task.sleep(until: .now.advanced(by: settlementDelay))
@@ -94,8 +102,35 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     }
 
     func menuRowSnapshot(at index: Int) async -> CommandRunnerSnapshot? {
+        menuRowSnapshotCalls.append(index)
+        if blocksMenuRowSnapshot {
+            blocksMenuRowSnapshot = false
+            menuRowSnapshotStarted = true
+            menuRowSnapshotStartWaiter?.resume()
+            menuRowSnapshotStartWaiter = nil
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                menuRowSnapshotRelease = continuation
+            }
+        }
         guard menuRowSnapshotValues.indices.contains(index) else { return nil }
         return menuRowSnapshotValues[index]
+    }
+
+    func waitForMenuRowSnapshotStart() async {
+        if menuRowSnapshotStarted { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            menuRowSnapshotStartWaiter = continuation
+        }
+    }
+
+    func releaseMenuRowSnapshot() {
+        menuRowSnapshotRelease?.resume()
+        menuRowSnapshotRelease = nil
+    }
+
+    func menuRowSnapshot(at index: Int, expecting token: AnyObject) async -> CommandRunnerSnapshot? {
+        guard token === actionToken else { return nil }
+        return await menuRowSnapshot(at: index)
     }
 
     func menuRowRuntimeSnapshot(at index: Int) -> ItemRuntimeSnapshot? {
@@ -649,13 +684,105 @@ final class StatusItemControllerTests: XCTestCase {
             CommandRunnerSnapshot(isRunning: false, lastExecution: execution, skippedRefreshes: 2)
         ]
 
-        let menu = await controller.makeLifecycleMenu(forManagedItem: factory.created[0])
-        let titles = menu.items.map(\.title)
+        let build = await controller.makeLifecycleMenuBuild(forManagedItem: factory.created[0])
+        XCTAssertTrue(build.isCurrent)
+        let titles = build.menu.items.map(\.title)
 
         XCTAssertTrue(titles.contains("Action \"Fail action\": waiting"))
         XCTAssertTrue(titles.contains("Action \"Fail action\": last exit code: 7"))
         XCTAssertTrue(titles.contains("Action \"Fail action\": stderr: action-error"))
         XCTAssertTrue(titles.contains("Action \"Fail action\": skipped invocations: 2"))
+    }
+
+    func testDiagnosticsMenuDiscardsRowShorteningReloadCommittedDuringRunnerSnapshot() async throws {
+        let factory = FakeManagedItemFactory()
+        let controller = makeController(factory: factory)
+        addTeardownBlock { @MainActor in
+            await controller.shutdown()
+        }
+        let original = ItemConfig(
+            name: "codex",
+            run: "echo value",
+            interval: .manual,
+            menu: [
+                MenuRowConfig(label: "Old first", action: "echo old-first"),
+                MenuRowConfig(label: "Old second", action: "echo old-second")
+            ]
+        )
+        await controller.apply(config: PinchosConfig(items: [original]))
+        let item = factory.created[0]
+        let runnerSnapshot = CommandRunnerSnapshot(isRunning: false, lastExecution: nil, skippedRefreshes: 0)
+        item.menuRowSnapshotValues = [runnerSnapshot, runnerSnapshot]
+        item.blocksMenuRowSnapshot = true
+
+        let snapshotStarted = Task { @MainActor in
+            await item.waitForMenuRowSnapshotStart()
+        }
+        let buildTask = Task { @MainActor in
+            await controller.makeLifecycleMenuBuild(forManagedItem: item)
+        }
+        await snapshotStarted.value
+
+        let shortened = ItemConfig(
+            name: "codex",
+            run: "echo value",
+            interval: .manual,
+            menu: [MenuRowConfig(label: "Replacement", action: "echo replacement")]
+        )
+        await controller.apply(config: PinchosConfig(items: [shortened]))
+        item.releaseMenuRowSnapshot()
+        let build = await buildTask.value
+
+        XCTAssertFalse(build.isCurrent)
+        XCTAssertTrue(build.menu.items.isEmpty)
+        XCTAssertEqual(item.menuRowSnapshotCalls, [0])
+    }
+
+    func testDiagnosticsMenuDiscardsSameLengthRowReplacementCommittedDuringRunnerSnapshot() async throws {
+        let factory = FakeManagedItemFactory()
+        let controller = makeController(factory: factory)
+        addTeardownBlock { @MainActor in
+            await controller.shutdown()
+        }
+        let original = ItemConfig(
+            name: "codex",
+            run: "echo value",
+            interval: .manual,
+            menu: [
+                MenuRowConfig(label: "Old first", action: "echo old-first"),
+                MenuRowConfig(label: "Old second", action: "echo old-second")
+            ]
+        )
+        await controller.apply(config: PinchosConfig(items: [original]))
+        let item = factory.created[0]
+        let runnerSnapshot = CommandRunnerSnapshot(isRunning: false, lastExecution: nil, skippedRefreshes: 0)
+        item.menuRowSnapshotValues = [runnerSnapshot, runnerSnapshot]
+        item.blocksMenuRowSnapshot = true
+
+        let snapshotStarted = Task { @MainActor in
+            await item.waitForMenuRowSnapshotStart()
+        }
+        let buildTask = Task { @MainActor in
+            await controller.makeLifecycleMenuBuild(forManagedItem: item)
+        }
+        await snapshotStarted.value
+
+        let replacement = ItemConfig(
+            name: "codex",
+            run: "echo value",
+            interval: .manual,
+            menu: [
+                MenuRowConfig(label: "New first", action: "echo new-first"),
+                MenuRowConfig(label: "New second", action: "echo new-second")
+            ]
+        )
+        await controller.apply(config: PinchosConfig(items: [replacement]))
+        item.releaseMenuRowSnapshot()
+        let build = await buildTask.value
+
+        XCTAssertFalse(build.isCurrent)
+        XCTAssertTrue(build.menu.items.isEmpty)
+        XCTAssertEqual(item.menuRowSnapshotCalls, [0])
     }
 
     func testEnabledItemMenuLeavesActionsEnabledAndOmitsDisabledState() async throws {
