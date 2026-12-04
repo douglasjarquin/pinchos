@@ -52,7 +52,12 @@ artifact="Pinchos-${version}-macos-arm64.zip"
 base_url="${PINCHOS_BASE_URL:-https://github.com/$repo/releases/download/v${version}}"
 
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/pinchos-install.XXXXXX")"
-trap 'rm -rf "$tmp_dir"' EXIT
+staging=""
+cleanup() {
+  rm -rf "$tmp_dir"
+  [ -z "$staging" ] || rm -rf "$staging"
+}
+trap cleanup EXIT
 
 info "Downloading Pinchos v$version ($artifact)..."
 curl -fL --progress-bar -o "$tmp_dir/$artifact" "$base_url/$artifact" \
@@ -109,27 +114,34 @@ mkdir -p "$install_dir" || fail "cannot create install directory $install_dir."
 target="$install_dir/$app_name"
 [ -w "$install_dir" ] || fail "install directory is not writable: $install_dir (set PINCHOS_INSTALL_DIR)."
 
-# Stage beside the target and swap, so a failed copy never leaves a partial
-# or missing install. Same-directory moves are atomic on one volume.
+# Stage beside the target and smoke-test the staged CLI before touching any
+# existing install. `config-path` resolves from HOME/XDG_CONFIG_HOME rather
+# than the bundle's final location. Same-directory moves are atomic on one volume.
 staging="$install_dir/.${app_name}.tmp-$$"
 rm -rf "$staging"
 ditto "$app_src" "$staging" || fail "could not stage $app_name into $install_dir."
+staging_cli="$staging/Contents/MacOS/pinchos"
+[ -x "$staging_cli" ] || fail "downloaded app is missing an executable CLI smoke-check binary."
+config_path="$("$staging_cli" config-path)" || fail "downloaded app failed its CLI smoke check."
+
 old=""
 if [ -d "$target" ]; then
   old="$install_dir/.${app_name}.old-$$"
-  mv "$target" "$old" || { rm -rf "$staging"; fail "could not move existing $target aside."; }
+  mv "$target" "$old" || fail "could not move existing $target aside."
 fi
 if ! mv "$staging" "$target"; then
-  [ -z "$old" ] || mv "$old" "$target" 2>/dev/null || true
+  if [ -n "$old" ] && [ -d "$old" ] && [ ! -e "$target" ]; then
+    mv "$old" "$target" 2>/dev/null || true
+  fi
   fail "could not install $app_name to $target."
 fi
+staging=""
 [ -z "$old" ] || rm -rf "$old"
 
 # The install-time `spctl` assessment above is what enforces Gatekeeper
 # policy on this path: curl does not set com.apple.quarantine, so Gatekeeper
 # would not assess this app at first launch on its own.
 cli="$target/Contents/MacOS/pinchos"
-config_path="$("$cli" config-path)" || fail "installed app failed its CLI smoke check."
 
 info ""
 info "Installed Pinchos v$version to $target"
