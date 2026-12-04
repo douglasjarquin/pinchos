@@ -21,6 +21,10 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     private var menuRowSnapshotRelease: CheckedContinuation<Void, Never>?
     private var menuRowSnapshotStarted = false
     private(set) var menuRowSnapshotCalls: [Int] = []
+    var blocksPrepareUpdate = false
+    private var prepareUpdateStartWaiter: CheckedContinuation<Void, Never>?
+    private var prepareUpdateRelease: CheckedContinuation<Void, Never>?
+    private var prepareUpdateStarted = false
     /// When set, `prepareUpdate`/`prepareRemoval` sleep for this duration
     /// after logging, letting tests prove operations across many fake items
     /// are fired and awaited concurrently (bounded by the slowest one) under
@@ -38,6 +42,7 @@ private final class FakeManagedItem: ManagedItemLifecycle {
         self.initiallyVisible = initiallyVisible
         self.ownedStatusItem = ownedStatusItem
         self.isVisible = initiallyVisible
+        replaceActionTokens(for: config.menu)
     }
 
     func owns(statusItem: NSStatusItem) -> Bool {
@@ -55,14 +60,46 @@ private final class FakeManagedItem: ManagedItemLifecycle {
         configurationRevision &+= 1
         pendingConfig = config
         eventLog.append("prepare-update:\(config.name)")
+        if blocksPrepareUpdate {
+            blocksPrepareUpdate = false
+            prepareUpdateStarted = true
+            prepareUpdateStartWaiter?.resume()
+            prepareUpdateStartWaiter = nil
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                prepareUpdateRelease = continuation
+            }
+        }
         if let settlementDelay {
             try? await Task.sleep(until: .now.advanced(by: settlementDelay))
         }
     }
 
+    func waitForPrepareUpdateStart() async {
+        if prepareUpdateStarted { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            prepareUpdateStartWaiter = continuation
+        }
+    }
+
+    func releasePrepareUpdate() {
+        prepareUpdateRelease?.resume()
+        prepareUpdateRelease = nil
+    }
+
     func commitPreparedUpdate() {
+        configurationRevision &+= 1
+        let previousConfig = config
         config = pendingConfig!
         pendingConfig = nil
+        if previousConfig.menu != config.menu || previousConfig.timeout != config.timeout {
+            replaceActionTokens(for: config.menu)
+        }
+        if previousConfig.run != config.run
+            || previousConfig.interval != config.interval
+            || previousConfig.timeout != config.timeout
+            || previousConfig.menu != config.menu {
+            refreshToken = NSObject()
+        }
         isVisible = true
         eventLog.append("commit-update:\(config.name)")
     }
@@ -76,6 +113,7 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     }
 
     func commitRemoval() {
+        configurationRevision &+= 1
         eventLog.append("commit-removal:\(config.name)")
     }
 
@@ -129,29 +167,40 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     }
 
     func menuRowSnapshot(at index: Int, expecting token: AnyObject) async -> CommandRunnerSnapshot? {
-        guard token === actionToken else { return nil }
-        return await menuRowSnapshot(at: index)
+        guard token === actionTokens[index] else { return nil }
+        let snapshot = await menuRowSnapshot(at: index)
+        guard token === actionTokens[index] else { return nil }
+        return snapshot
     }
 
     func menuRowRuntimeSnapshot(at index: Int) -> ItemRuntimeSnapshot? {
         menuRowRuntimeSnapshotValues[index]
     }
 
-    private let actionToken = NSObject()
+    private var actionTokens: [Int: NSObject] = [:]
+    private var refreshToken = NSObject()
+
+    private func replaceActionTokens(for rows: [MenuRowConfig]) {
+        actionTokens = rows.indices.reduce(into: [:]) { tokens, index in
+            if rows[index].action != nil {
+                tokens[index] = NSObject()
+            }
+        }
+    }
 
     func menuRowActionToken(at index: Int) -> AnyObject? {
-        menuRows.indices.contains(index) && menuRows[index].action != nil ? actionToken : nil
+        menuRows.indices.contains(index) && menuRows[index].action != nil ? actionTokens[index] : nil
     }
 
     func invokeMenuRow(at index: Int, expecting token: AnyObject) {
-        guard token === actionToken else { return }
+        guard token === actionTokens[index] else { return }
         eventLog.append("action:\(index)")
     }
 
-    var refreshNowToken: AnyObject? { actionToken }
+    var refreshNowToken: AnyObject? { refreshToken }
 
     func refreshNow(expecting token: AnyObject) {
-        guard token === actionToken else { return }
+        guard token === refreshToken else { return }
         eventLog.append("refresh-now:\(config.name)")
     }
 }
@@ -166,6 +215,17 @@ private final class EventLog {
 
     func clear() {
         events.removeAll()
+    }
+}
+
+@MainActor
+private final class FakeStatusItemHost: StatusItemHost {
+    private(set) var presented = 0
+
+    func makeStatusItem() -> NSStatusItem? { NSStatusItem() }
+    func removeStatusItem(_ statusItem: NSStatusItem) {}
+    func present(menu: NSMenu, on statusItem: NSStatusItem) {
+        presented += 1
     }
 }
 
@@ -201,12 +261,14 @@ final class StatusItemControllerTests: XCTestCase {
     private func makeController(
         factory: FakeManagedItemFactory,
         configPath: String = "/tmp/pinchos-test.toml",
-        onReload: @escaping () -> Void = {}
+        onReload: @escaping () -> Void = {},
+        statusItemHost: (any StatusItemHost)? = nil
     ) -> StatusItemController {
         StatusItemController(
             configPath: configPath,
             onReload: onReload,
-            itemFactory: factory
+            itemFactory: factory,
+            statusItemHost: statusItemHost
         )
     }
 
@@ -782,6 +844,78 @@ final class StatusItemControllerTests: XCTestCase {
 
         XCTAssertFalse(build.isCurrent)
         XCTAssertTrue(build.menu.items.isEmpty)
+        XCTAssertEqual(item.menuRowSnapshotCalls, [0])
+    }
+
+    func testDiagnosticsMenuDiscardsShorterReplacementCommittedDuringPrepareSettlement() async throws {
+        try await assertDiagnosticsMenuDiscardsReplacementDuringPrepareSettlement(
+            replacementMenu: [MenuRowConfig(label: "Replacement", action: "echo replacement")]
+        )
+    }
+
+    func testDiagnosticsMenuDiscardsSameLengthReplacementCommittedDuringPrepareSettlement() async throws {
+        try await assertDiagnosticsMenuDiscardsReplacementDuringPrepareSettlement(
+            replacementMenu: [
+                MenuRowConfig(label: "New first", action: "echo new-first"),
+                MenuRowConfig(label: "New second", action: "echo new-second")
+            ]
+        )
+    }
+
+    private func assertDiagnosticsMenuDiscardsReplacementDuringPrepareSettlement(
+        replacementMenu: [MenuRowConfig]
+    ) async throws {
+        let factory = FakeManagedItemFactory()
+        let host = FakeStatusItemHost()
+        let controller = makeController(factory: factory, statusItemHost: host)
+        addTeardownBlock { @MainActor in
+            await controller.shutdown()
+        }
+        let statusItem = NSStatusItem()
+        factory.statusItemToOwn = statusItem
+        let original = ItemConfig(
+            name: "codex",
+            run: "echo value",
+            interval: .manual,
+            menu: [
+                MenuRowConfig(label: "Old first", action: "echo old-first"),
+                MenuRowConfig(label: "Old second", action: "echo old-second")
+            ]
+        )
+        await controller.apply(config: PinchosConfig(items: [original]))
+        let item = factory.created[0]
+        let firstToken = try XCTUnwrap(item.menuRowActionToken(at: 0))
+        let secondToken = try XCTUnwrap(item.menuRowActionToken(at: 1))
+        XCTAssertFalse(firstToken === secondToken, "rows must not share one action token")
+        let runnerSnapshot = CommandRunnerSnapshot(isRunning: false, lastExecution: nil, skippedRefreshes: 0)
+        item.menuRowSnapshotValues = [runnerSnapshot, runnerSnapshot]
+        item.blocksMenuRowSnapshot = true
+        item.blocksPrepareUpdate = true
+
+        let replacement = ItemConfig(
+            name: "codex",
+            run: "echo value",
+            interval: .manual,
+            menu: replacementMenu
+        )
+        let applyTask = Task { @MainActor in
+            await controller.apply(config: PinchosConfig(items: [replacement]))
+        }
+        await item.waitForPrepareUpdateStart()
+        let menuTask = controller.requestDiagnosticsMenu(for: statusItem)
+        await item.waitForMenuRowSnapshotStart()
+
+        item.releasePrepareUpdate()
+        await applyTask.value
+        XCTAssertEqual(item.configurationRevision, 2, "prepare and commit must be distinct revision steps")
+        let replacementToken = try XCTUnwrap(item.menuRowActionToken(at: 0))
+        XCTAssertFalse(firstToken === replacementToken, "committing replacement rows must replace their action tokens")
+        item.releaseMenuRowSnapshot()
+        let build = await menuTask.value
+
+        XCTAssertFalse(build.isCurrent)
+        XCTAssertTrue(build.menu.items.isEmpty)
+        XCTAssertEqual(host.presented, 0)
         XCTAssertEqual(item.menuRowSnapshotCalls, [0])
     }
 

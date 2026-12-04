@@ -195,6 +195,15 @@ private struct ItemMenuSnapshot {
     let rows: [Row]
 }
 
+private struct CollapsedItemSnapshot {
+    let name: String
+    let item: any ManagedItemLifecycle
+    let itemID: ObjectIdentifier
+    let config: ItemConfig
+    let configurationRevision: UInt64
+    let menuSnapshot: ItemMenuSnapshot
+}
+
 struct LifecycleMenuBuild {
     let menu: NSMenu
     let isCurrent: Bool
@@ -350,22 +359,28 @@ final class StatusItemController: StatusItemMenuDelegate {
         // the same in-process snapshots as tests; it never invents cache
         // health and does not run commands merely to inspect them.
         if revealsDiagnostics {
-            menuGeneration += 1
-            let generation = menuGeneration
-            Task { @MainActor [weak self, statusItem, generation] in
-                guard let self else { return }
-                let build = await self.makeLifecycleMenuBuild(for: statusItem, revealsDiagnostics: true)
-                guard build.isCurrent,
-                      self.barPresentation == .expanded,
-                      self.menuGeneration == generation,
-                      self.items.values.contains(where: { $0.owns(statusItem: statusItem) })
-                else { return }
-                self.present(menu: build.menu, on: statusItem)
-            }
+            _ = requestDiagnosticsMenu(for: statusItem)
             return
         }
         let menu = makeLifecycleMenuImmediately(for: statusItem)
         present(menu: menu, on: statusItem)
+    }
+
+    @discardableResult
+    func requestDiagnosticsMenu(for statusItem: NSStatusItem) -> Task<LifecycleMenuBuild, Never> {
+        menuGeneration += 1
+        let generation = menuGeneration
+        return Task { @MainActor [weak self, statusItem, generation] in
+            guard let self else { return LifecycleMenuBuild(menu: NSMenu(), isCurrent: false) }
+            let build = await self.makeLifecycleMenuBuild(for: statusItem, revealsDiagnostics: true)
+            guard build.isCurrent,
+                  self.barPresentation == .expanded,
+                  self.menuGeneration == generation,
+                  self.items.values.contains(where: { $0.owns(statusItem: statusItem) })
+            else { return build }
+            self.present(menu: build.menu, on: statusItem)
+            return build
+        }
     }
 
     private func currentConfig() -> PinchosConfig {
@@ -400,6 +415,7 @@ final class StatusItemController: StatusItemMenuDelegate {
     private func apply(diff: ConfigDiff, config: PinchosConfig) async {
         if diff.requiresNativeRebuild {
             await rebuild(with: config)
+            menuGeneration += 1
             return
         }
 
@@ -442,6 +458,7 @@ final class StatusItemController: StatusItemMenuDelegate {
             item.activate()
         }
         order = diff.newOrder
+        menuGeneration += 1
     }
 
     func shutdown() async {
@@ -565,18 +582,19 @@ final class StatusItemController: StatusItemMenuDelegate {
     }
 
     @discardableResult
-    func requestCollapsedMenu() -> Task<Void, Never>? {
+    func requestCollapsedMenu() -> Task<LifecycleMenuBuild, Never>? {
         guard barPresentation == .collapsed, let collapsedStatusItem else { return nil }
         let revealsDiagnostics = NSApp.currentEvent?.modifierFlags.contains(.option) == true
         let generation = menuGeneration
         return Task { @MainActor [weak self, collapsedStatusItem, generation, revealsDiagnostics] in
-            guard let self else { return }
+            guard let self else { return LifecycleMenuBuild(menu: NSMenu(), isCurrent: false) }
             let build = await self.makeCollapsedMenuBuild(revealsDiagnostics: revealsDiagnostics)
             guard build.isCurrent,
                   self.barPresentation == .collapsed,
                   self.collapsedStatusItem === collapsedStatusItem,
-                  self.menuGeneration == generation else { return }
+                  self.menuGeneration == generation else { return build }
             self.present(menu: build.menu, on: collapsedStatusItem)
+            return build
         }
     }
 
@@ -715,14 +733,15 @@ final class StatusItemController: StatusItemMenuDelegate {
     private func makeLifecycleMenuBuild(
         forManagedItem item: (any ManagedItemLifecycle)?,
         revealsDiagnostics: Bool,
-        includesGlobalFooter: Bool
+        includesGlobalFooter: Bool,
+        itemMenuSnapshot: ItemMenuSnapshot? = nil
     ) async -> LifecycleMenuBuild {
         let controllerMenuGeneration = menuGeneration
         let menu = NSMenu()
         var itemSnapshot: ItemMenuSnapshot?
         var contentIsCurrent = true
         if let item {
-            let snapshot = captureMenuSnapshot(for: item)
+            let snapshot = itemMenuSnapshot ?? captureMenuSnapshot(for: item)
             itemSnapshot = snapshot
             contentIsCurrent = await addMenuContent(
                 for: item,
@@ -756,29 +775,35 @@ final class StatusItemController: StatusItemMenuDelegate {
         if recoveryState.isVisible {
             menu.addItem(makeCollapsedRecoveryItem())
         }
-        let topLevelItems = topLevelManagedItems()
-        let itemRevisions = topLevelItems.map(\.configurationRevision)
-        for (index, item) in topLevelItems.enumerated() {
-            let itemRevision = itemRevisions[index]
+        let topLevelItems = collapsedItemSnapshots()
+        for itemSnapshot in topLevelItems {
+            guard collapsedItemIsCurrent(itemSnapshot),
+                  menuGeneration == controllerMenuGeneration
+            else {
+                isCurrent = false
+                break
+            }
             let submenuBuild = await makeLifecycleMenuBuild(
-                forManagedItem: item,
+                forManagedItem: itemSnapshot.item,
                 revealsDiagnostics: revealsDiagnostics,
-                includesGlobalFooter: false
+                includesGlobalFooter: false,
+                itemMenuSnapshot: itemSnapshot.menuSnapshot
             )
             guard submenuBuild.isCurrent,
-                  item.configurationRevision == itemRevision,
+                  collapsedItemIsCurrent(itemSnapshot),
                   menuGeneration == controllerMenuGeneration
             else {
                 isCurrent = false
                 break
             }
-            let rowInfo = await collapsedRow(for: item)
-            guard item.configurationRevision == itemRevision,
+            let runtimeSnapshot = await itemSnapshot.item.runtimeSnapshot()
+            guard collapsedItemIsCurrent(itemSnapshot),
                   menuGeneration == controllerMenuGeneration
             else {
                 isCurrent = false
                 break
             }
+            let rowInfo = collapsedRow(config: itemSnapshot.config, snapshot: runtimeSnapshot)
             let row = NSMenuItem(title: rowInfo.title, action: nil, keyEquivalent: "")
             if let image = StatusItemIconRenderer.system.render(rowInfo.iconSource).image {
                 row.image = image
@@ -796,9 +821,7 @@ final class StatusItemController: StatusItemMenuDelegate {
         }
         isCurrent = isCurrent
             && menuGeneration == controllerMenuGeneration
-            && zip(topLevelItems, itemRevisions).allSatisfy { item, revision in
-                item.configurationRevision == revision
-            }
+            && topLevelItems.allSatisfy(collapsedItemIsCurrent)
         if !isCurrent {
             menu.removeAllItems()
         }
@@ -813,11 +836,25 @@ final class StatusItemController: StatusItemMenuDelegate {
         return item
     }
 
-    private func topLevelManagedItems() -> [any ManagedItemLifecycle] {
+    private func collapsedItemSnapshots() -> [CollapsedItemSnapshot] {
         return order.compactMap { name in
             guard let item = items[name], item.isVisible else { return nil }
-            return item
+            return CollapsedItemSnapshot(
+                name: name,
+                item: item,
+                itemID: ObjectIdentifier(item),
+                config: item.config,
+                configurationRevision: item.configurationRevision,
+                menuSnapshot: captureMenuSnapshot(for: item)
+            )
         }
+    }
+
+    private func collapsedItemIsCurrent(_ snapshot: CollapsedItemSnapshot) -> Bool {
+        guard let item = items[snapshot.name] else { return false }
+        return ObjectIdentifier(item) == snapshot.itemID
+            && item.isVisible
+            && item.configurationRevision == snapshot.configurationRevision
     }
 
     /// The first-level label (and current icon source) of a collapsed-menu row,
@@ -827,10 +864,9 @@ final class StatusItemController: StatusItemMenuDelegate {
     /// `error_text` when there is no value -- never its config name. The icon
     /// source follows the bar and the config's icon.
     private func collapsedRow(
-        for item: any ManagedItemLifecycle
-    ) async -> (title: String, spoken: String, iconSource: ItemIconSource?) {
-        let commandConfig = item.config
-        let snapshot = await item.runtimeSnapshot()
+        config commandConfig: ItemConfig,
+        snapshot: ItemRuntimeSnapshot
+    ) -> (title: String, spoken: String, iconSource: ItemIconSource?) {
         let value = snapshot.fullOutput.map { lastTrimmedLine(of: $0) }
         let formatted = value.flatMap { $0.isEmpty ? nil : applyFormat(commandConfig.format, output: $0) }
             ?? "–"

@@ -392,6 +392,7 @@ final class ManagedItem: ManagedItemLifecycle {
 
     func commitPreparedUpdate() {
         guard case .updateReady(let pendingUpdate) = lifecycle else { return }
+        configurationRevisionValue &+= 1
         // The item stays in `updateReady` until the new configuration is fully
         // installed. `requestMenuRowRefresh` no-ops until `.live`, so new or
         // changed cached rows are requested after that flip. A retained cached
@@ -515,6 +516,7 @@ final class ManagedItem: ManagedItemLifecycle {
 
     func commitRemoval() {
         guard case .preparingRemoval = lifecycle else { return }
+        configurationRevisionValue &+= 1
         lifecycle = .retired
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
