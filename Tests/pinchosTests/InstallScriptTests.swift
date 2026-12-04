@@ -7,6 +7,13 @@ import XCTest
 final class InstallScriptTests: XCTestCase {
     private let version = "9.9.9"
     private var artifact: String { "Pinchos-\(version)-macos-arm64.zip" }
+    private let fixtureCLI = """
+        #!/bin/bash
+        if [ "${PINCHOS_FIXTURE_SMOKE_FAILS:-0}" = "1" ]; then
+          exit 1
+        fi
+        printf '%s\\n' "${HOME}/.config/pinchos/pinchos.toml"
+        """
     private var fixture: URL!
     private var dist: URL { fixture.appendingPathComponent("dist") }
     private var installDir: URL { fixture.appendingPathComponent("install") }
@@ -19,6 +26,9 @@ final class InstallScriptTests: XCTestCase {
         // An unsigned but well-formed bundle: only the signature gate can stop it.
         let bundle = fixture.appendingPathComponent("bundle/Pinchos.app/Contents/MacOS")
         try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let cli = bundle.appendingPathComponent("pinchos")
+        try fixtureCLI.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", "Pinchos.app", dist.appendingPathComponent(artifact).path],
                 in: fixture.appendingPathComponent("bundle"))
     }
@@ -77,6 +87,50 @@ final class InstallScriptTests: XCTestCase {
         try assertNothingInstalled()
     }
 
+    func testFailedSmokeCheckPreservesExistingInstallAndCleansStaging() throws {
+        try writeSidecar("\(try artifactDigest())  \(artifact)\n")
+        let originalCLI = "#!/bin/bash\necho original\n"
+        try installExistingApp(cliContents: originalCLI)
+        let shimBin = try writeSignatureShims()
+
+        let result = try install(
+            path: shimBin.path + ":/usr/bin:/bin:/usr/sbin:/sbin",
+            extraEnvironment: ["PINCHOS_FIXTURE_SMOKE_FAILS": "1"]
+        )
+
+        XCTAssertNotEqual(result.status, 0, result.output)
+        XCTAssertTrue(result.output.contains("CLI smoke check"), result.output)
+        XCTAssertEqual(try String(contentsOf: installedCLI(), encoding: .utf8), originalCLI)
+        let contents = try FileManager.default.contentsOfDirectory(atPath: installDir.path)
+        XCTAssertEqual(contents, ["Pinchos.app"], "installer left staging or backup files behind")
+    }
+
+    func testFailedSmokeCheckOnFreshInstallLeavesNothingBehind() throws {
+        try writeSidecar("\(try artifactDigest())  \(artifact)\n")
+        let shimBin = try writeSignatureShims()
+
+        let result = try install(
+            path: shimBin.path + ":/usr/bin:/bin:/usr/sbin:/sbin",
+            extraEnvironment: ["PINCHOS_FIXTURE_SMOKE_FAILS": "1"]
+        )
+
+        XCTAssertNotEqual(result.status, 0, result.output)
+        try assertNothingInstalled()
+    }
+
+    func testPassingSmokeCheckUpgradesExistingInstallAndRemovesBackup() throws {
+        try writeSidecar("\(try artifactDigest())  \(artifact)\n")
+        try installExistingApp(cliContents: "#!/bin/bash\necho original\n")
+        let shimBin = try writeSignatureShims()
+
+        let result = try install(path: shimBin.path + ":/usr/bin:/bin:/usr/sbin:/sbin")
+
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(try String(contentsOf: installedCLI(), encoding: .utf8), fixtureCLI)
+        let contents = try FileManager.default.contentsOfDirectory(atPath: installDir.path)
+        XCTAssertEqual(contents, ["Pinchos.app"], "installer left staging or backup files behind")
+    }
+
     // MARK: - Helpers
 
     private func artifactDigest() throws -> String {
@@ -88,26 +142,67 @@ final class InstallScriptTests: XCTestCase {
         try Data(contents.utf8).write(to: dist.appendingPathComponent("\(artifact).sha256"))
     }
 
+    private func installedCLI() -> URL {
+        installDir.appendingPathComponent("Pinchos.app/Contents/MacOS/pinchos")
+    }
+
+    private func installExistingApp(cliContents: String) throws {
+        let bundle = installDir.appendingPathComponent("Pinchos.app/Contents/MacOS")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try writeExecutable(cliContents, at: bundle.appendingPathComponent("pinchos"))
+    }
+
+    private func writeSignatureShims() throws -> URL {
+        let bin = fixture.appendingPathComponent("shim-bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let codesignScript = """
+            #!/bin/bash
+            for arg in "$@"; do
+              if [ "$arg" = "-dvv" ]; then
+                echo 'Authority=Developer ID Application: Test' >&2
+              fi
+            done
+            exit 0
+            """
+        let spctlScript = """
+            #!/bin/bash
+            exit 0
+            """
+        try writeExecutable(codesignScript, at: bin.appendingPathComponent("codesign"))
+        try writeExecutable(spctlScript, at: bin.appendingPathComponent("spctl"))
+        return bin
+    }
+
+    private func writeExecutable(_ contents: String, at url: URL) throws {
+        try contents.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
     private func assertNothingInstalled(file: StaticString = #filePath, line: UInt = #line) throws {
         let contents = try FileManager.default.contentsOfDirectory(atPath: installDir.path)
         XCTAssertEqual(contents, [], "installer left files behind", file: file, line: line)
     }
 
-    private func install() throws -> (status: Int32, output: String) {
+    private func install(
+        path: String = "/usr/bin:/bin:/usr/sbin:/sbin",
+        extraEnvironment: [String: String] = [:]
+    ) throws -> (status: Int32, output: String) {
         let script = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("site/public/install.sh")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = [script.path]
-        process.environment = [
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        var environment = [
+            "PATH": path,
             "HOME": fixture.path,
             "TMPDIR": fixture.path,
             "PINCHOS_VERSION": version,
             "PINCHOS_BASE_URL": dist.absoluteString,
             "PINCHOS_INSTALL_DIR": installDir.path
         ]
+        environment.merge(extraEnvironment) { _, new in new }
+        process.environment = environment
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
