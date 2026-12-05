@@ -52,5 +52,6 @@ Keep implementation details out of the map. Name only user paths, stable handles
 
 - [Command-backed menu-bar item](./menu-bar-item.md) covers the extra's command value, native submenu rows, Refresh Now, and the checked-in clock example.
 - [Command-line interface](./cli.md) covers `init`, `validate`, `doctor`, `run`, `config-path`, and `open-config`.
+- [Live config reload](./live-config-reload.md) covers file-watch and Reload Config, incremental add/remove, last-good on a malformed file, the recovery extra, and stale-menu invalidation.
 
 The automated suite today is `swift test`, which covers the parser, command runner, scheduler, and AppKit-headless lifecycle paths described in `VERIFY.md`'s Scenarios section.
