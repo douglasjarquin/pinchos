@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pinchos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish signed release
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout immutable tagged commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate signing secret presence
+        env:
+          MACOS_SIGNING_CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_B64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: mise-tasks/release check-secrets
+
+      - name: Validate tag, revision, dependencies, and release collision
+        id: inputs
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(mise-tasks/release validate-tag "$RELEASE_TAG")"
+          mise-tasks/release check-release-conflict "$RELEASE_TAG"
+          [[ -f Package.resolved ]] || { echo 'release: error: Package.resolved is missing' >&2; exit 1; }
+          commit="$(git rev-parse HEAD)"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo 'release: error: checkout did not resolve to a full commit SHA' >&2; exit 1; }
+          mise-tasks/release verify-tag-target "$RELEASE_TAG" "$commit"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Install shellcheck for release guard tests
+        run: brew install shellcheck
+
+      - name: Run tests and release build from the tagged commit
+        run: |
+          set -euo pipefail
+          swift build
+          swift test
+          swift build -c release
+          git diff --exit-code -- Package.resolved
+
+      - name: Sign, notarize, staple, archive, and verify
+        env:
+          RELEASE_VERSION: ${{ steps.inputs.outputs.version }}
+          MACOS_SIGNING_CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_B64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/pinchos-release-artifacts"
+          mkdir -p "$artifact_dir"
+          mise-tasks/release build "$RELEASE_VERSION" "$artifact_dir"
+
+      - name: Publish immutable GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ steps.inputs.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mise-tasks/release verify-tag-target "$RELEASE_TAG" "$RELEASE_COMMIT"
+          mise-tasks/release publish "$RELEASE_TAG" "$RELEASE_COMMIT" "$RUNNER_TEMP/pinchos-release-artifacts"
+
+      - name: Clean ephemeral signing material
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -x mise-tasks/release ]]; then
+            mise-tasks/release cleanup
+          fi
