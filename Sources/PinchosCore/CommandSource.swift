@@ -161,12 +161,6 @@ public actor CommandSource {
     private var refreshingOwner: UInt64?
     private var runnerStarted = false
     private var generation: UInt64 = 0
-    /// At most one in-flight execution. Additional `refresh()` callers join
-    /// this task instead of appending waiters. Cancelling the last joiner of
-    /// a flight that has not reached the runner cancels the queued permit
-    /// wait. A command that already started is left running so lingering
-    /// settlement can sleep instead of busy-spin, and still records its
-    /// result in the shared cache.
     private var inFlight: Task<CachedValue, Never>?
     private var inFlightID: UUID?
     private var joiners: [UUID: RefreshJoiner] = [:]
