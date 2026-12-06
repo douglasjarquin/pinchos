@@ -96,8 +96,6 @@ info "Verifying signature and notarization..."
 # anything unsigned, ad hoc, self-signed, or not notarized fails closed here.
 codesign --verify --deep --strict "$app_src" \
   || fail "signature verification failed for $app_name; refusing to install a tampered bundle."
-# No `grep -q`: it exits on first match and pipefail then reports codesign's
-# SIGPIPE as failure. Plain grep reads all input and prints the matched line.
 codesign -dvv "$app_src" 2>&1 | grep "Authority=Developer ID Application:" \
   || fail "$app_name is not signed with a Developer ID Application certificate; refusing to install an ad hoc or self-signed artifact."
 spctl --assess --type execute -vv "$app_src" \

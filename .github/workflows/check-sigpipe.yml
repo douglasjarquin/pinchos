@@ -1,0 +1,19 @@
+name: Check SIGPIPE
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  sigpipe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Reject raw pipe writes that can deliver SIGPIPE
+        run: python3 scripts/checks/test_sigpipe.py
