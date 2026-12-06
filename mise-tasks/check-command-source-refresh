@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Model-check CommandSource last-joiner cancellation.
+# TLC 2.19 from TLA+ tools 1.7.4. A pass is this model only.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+version="1.7.4"
+expected="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+jar_url="https://github.com/tlaplus/tlaplus/releases/download/v${version}/tla2tools.jar"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/pinchos/tla2tools-${version}.jar"
+spec="$repo_root/formal/CommandSourceRefresh.tla"
+
+if ! command -v java >/dev/null 2>&1; then
+  echo "check-command-source-refresh: java is not on PATH (Java 11 or later)" >&2
+  exit 1
+fi
+
+mkdir -p "$(dirname "$cache")"
+digest() {
+  shasum -a 256 "$1" | awk '{print $1}'
+}
+
+if [ ! -f "$cache" ] || [ "$(digest "$cache")" != "$expected" ]; then
+  tmp="$(mktemp)"
+  curl -fsSL -o "$tmp" "$jar_url"
+  [ "$(digest "$tmp")" = "$expected" ]
+  mv "$tmp" "$cache"
+fi
+
+run_tlc() {
+  local config="$1"
+  local log="$2"
+  local work
+  work="$(mktemp -d)"
+  (
+    cd "$work"
+    java -XX:+UseParallelGC -jar "$cache" -nowarning -workers 1 \
+      -config "$config" "$spec" >"$log" 2>&1
+  )
+  local status=$?
+  rm -rf "$work"
+  return "$status"
+}
+
+good_log="$(mktemp)"
+broken_log="$(mktemp)"
+trap 'rm -f "$good_log" "$broken_log"' EXIT
+
+if ! run_tlc "$repo_root/formal/CommandSourceRefresh.cfg" "$good_log"; then
+  cat "$good_log" >&2
+  echo "check-command-source-refresh: the fixed model failed" >&2
+  exit 1
+fi
+if ! grep -q "Model checking completed. No error has been found." "$good_log"; then
+  cat "$good_log" >&2
+  echo "check-command-source-refresh: TLC did not report a clean pass" >&2
+  exit 1
+fi
+
+set +e
+run_tlc "$repo_root/formal/CommandSourceRefreshBroken.cfg" "$broken_log"
+broken_status=$?
+set -e
+if [ "$broken_status" -eq 0 ] || ! grep -q "Invariant StartedRunIsNotCancelled is violated." "$broken_log"; then
+  cat "$broken_log" >&2
+  echo "check-command-source-refresh: BugMode must violate StartedRunIsNotCancelled (28d60a4)" >&2
+  exit 1
+fi
+if ! grep -q "MarkRunnerStarted" "$broken_log" || ! grep -q "CancelJoiner" "$broken_log"; then
+  cat "$broken_log" >&2
+  echo "check-command-source-refresh: the counterexample is not last-joiner cancel after the runner starts" >&2
+  exit 1
+fi
+
+echo "command source refresh model passed (BugMode replays last-joiner cancel after the runner starts)"
