@@ -62,16 +62,10 @@ trap cleanup EXIT
 info "Downloading Pinchos v$version ($artifact)..."
 curl -fL --progress-bar -o "$tmp_dir/$artifact" "$base_url/$artifact" \
   || fail "download failed: $base_url/$artifact (release may not exist yet)"
-# The sidecar contract (issue #15 pipeline): literal `shasum -a 256 <zip>`
-# output, i.e. "<64-hex>  <zip name>", verifiable with `shasum -a 256 -c`.
 curl -fsSL -o "$tmp_dir/$artifact.sha256" "$base_url/$artifact.sha256" \
   || fail "checksum file missing at $base_url/$artifact.sha256; refusing to install an unverified artifact."
 
 info "Verifying SHA-256 checksum..."
-# Compare the sidecar byte-for-byte with the one line `shasum -a 256 <zip>`
-# prints, instead of `shasum -c`: -c verifies whatever file the downloaded
-# sidecar names (e.g. "<digest of /bin/ls>  /bin/ls"), and reading it via
-# command substitution would drop NULs and trailing newlines before checking.
 expected_digest="$(head -c 64 "$tmp_dir/$artifact.sha256")"
 printf '%s' "$expected_digest" | grep -Eqx '[0-9a-f]{64}' \
   || fail "checksum file does not start with a SHA-256 digest; refusing to install an unverified artifact."
