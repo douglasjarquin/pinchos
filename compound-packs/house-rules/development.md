@@ -34,7 +34,7 @@ Do not add hand-written .mjs files.
 Use the repository's supported TypeScript runtime and type-checking workflow.
 
 For `site/`, `mise.toml` pins Node 24 and `site/tsconfig.json` already exists.
-`site/src/scripts/recipes-filter.js` and `site/astro.config.mjs` are pre-existing JavaScript files; do not migrate them unless a future task explicitly asks for that migration.
+`site/src/scripts/recipes-filter.js` is a pre-existing JavaScript file; do not migrate it unless a future task explicitly asks for that migration.
 
 Use an existing mise task for repository commands.
 If the command needs a new entry point, add a file task under mise-tasks/.

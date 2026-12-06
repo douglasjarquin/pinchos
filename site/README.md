@@ -30,7 +30,7 @@ mise run site:build
 
 The static output is written to `dist/`.
 Preview an existing production build with `mise run site:preview`.
-The site uses `base: '/pinchos'` in `astro.config.mjs` because this repository is published as a project site rather than a user site.
+The site uses `base: '/pinchos'` in `astro.config.ts` because this repository is published as a project site rather than a user site.
 
 The product design system in `../design/docs/design-system.md` remains the authority for native AppKit behavior.
 This site quotes that behavior in the landing-page mockup and does not restyle the native product.
