@@ -41,6 +41,5 @@ If the command needs a new entry point, add a file task under mise-tasks/.
 Do not create one-off scripts.
 Keep reusable implementation code and tests with the code they support.
 
-`mise.toml` currently defines inline repository tasks, including `mise run verify`, and no `mise-tasks/` directory exists yet.
-Create `mise-tasks/` when adding the first file task.
+`mise.toml` still defines inline repository tasks, including `mise run verify`. Additional file tasks live under `mise-tasks/` (for example `mise-tasks/release`).
 Existing scripts such as `scripts/package-app.sh` are pre-existing; migrating them is out of scope unless a future task explicitly asks.
