@@ -55,5 +55,6 @@ Keep implementation details out of the map. Name only user paths, stable handles
 - [Live config reload](./live-config-reload.md) covers file-watch and Reload Config, incremental add/remove, last-good on a malformed file, the recovery extra, and stale-menu invalidation.
 - [Installer](./installer.md) covers the curl|bash install script, sidecar checksum and Gatekeeper fail-closed gates, preserving an existing app until the CLI smoke check passes, and the Homebrew cask.
 - [Release workflow](./release-workflow.md) covers the tag-driven signed GitHub Release, fail-closed tag/secrets/bundle/collision/checksum/tag-target gates, and the immutable zip plus SHA-256 sidecar.
+- [Recipes](./recipes.md) covers the nine copyable TOML examples, named-path validate before copy, and the site catalog/filter.
 
 The automated suite today is `swift test`, which covers the parser, command runner, scheduler, and AppKit-headless lifecycle paths described in `VERIFY.md`'s Scenarios section.
