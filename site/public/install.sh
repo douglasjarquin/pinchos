@@ -106,9 +106,6 @@ mkdir -p "$install_dir" || fail "cannot create install directory $install_dir."
 target="$install_dir/$app_name"
 [ -w "$install_dir" ] || fail "install directory is not writable: $install_dir (set PINCHOS_INSTALL_DIR)."
 
-# Stage beside the target and smoke-test the staged CLI before touching any
-# existing install. `config-path` resolves from HOME/XDG_CONFIG_HOME rather
-# than the bundle's final location. Same-directory moves are atomic on one volume.
 staging="$install_dir/.${app_name}.tmp-$$"
 rm -rf "$staging"
 ditto "$app_src" "$staging" || fail "could not stage $app_name into $install_dir."
