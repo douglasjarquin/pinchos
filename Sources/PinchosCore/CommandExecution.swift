@@ -748,10 +748,6 @@ private enum CommandExecutionEngine {
         var attributes: posix_spawnattr_t?
         try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
-        // CLOEXEC_DEFAULT: the command inherits only the stdin/stdout/stderr
-        // set up below - never the host's stdin, another concurrent command's
-        // pipe that has not been marked close-on-exec yet, or app-owned
-        // descriptors such as the config watcher's.
         try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)))
         try check(posix_spawnattr_setpgroup(&attributes, processGroupID))
 

@@ -1,0 +1,19 @@
+name: Check spawn isolation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  spawn:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Reject a posix_spawn that inherits host descriptors
+        run: python3 scripts/checks/test_spawn_isolation.py
