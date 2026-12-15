@@ -243,10 +243,10 @@ notarize_and_staple() {
   xcrun stapler staple "$app_path"
   xcrun stapler validate "$app_path"
   codesign --verify --deep --strict "$app_path"
-  if ! codesign -dvv "$app_path" 2>&1 | grep -q 'Authority=Developer ID Application:'; then
+  if ! codesign -dvv "$app_path" 2>&1 | grep 'Authority=Developer ID Application:'; then
     fail "signed bundle does not have a Developer ID Application authority"
   fi
-  if ! codesign -dv "$app_path" 2>&1 | grep -Eq 'flags=.*runtime'; then
+  if ! codesign -dv "$app_path" 2>&1 | grep -E 'flags=.*runtime'; then
     fail "signed bundle does not have the hardened runtime flag"
   fi
   spctl --assess --type execute -vv "$app_path"

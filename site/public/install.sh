@@ -85,9 +85,6 @@ app_src="$tmp_dir/extract/$app_name"
 [ -d "$app_src" ] || fail "archive did not contain $app_name."
 
 info "Verifying signature and notarization..."
-# codesign --verify alone accepts ad hoc signatures ("signed by someone"), so
-# assert the Developer ID authority and run a real Gatekeeper assessment;
-# anything unsigned, ad hoc, self-signed, or not notarized fails closed here.
 codesign --verify --deep --strict "$app_src" \
   || fail "signature verification failed for $app_name; refusing to install a tampered bundle."
 codesign -dvv "$app_src" 2>&1 | grep "Authority=Developer ID Application:" \
@@ -130,9 +127,6 @@ fi
 staging=""
 [ -z "$old" ] || rm -rf "$old"
 
-# The install-time `spctl` assessment above is what enforces Gatekeeper
-# policy on this path: curl does not set com.apple.quarantine, so Gatekeeper
-# would not assess this app at first launch on its own.
 cli="$target/Contents/MacOS/pinchos"
 
 info ""
