@@ -41,8 +41,6 @@ extension SupervisorProcessSession {
             var attributes: posix_spawnattr_t?
             try check(posix_spawnattr_init(&attributes), context: "unable to initialize supervisor attributes")
             defer { posix_spawnattr_destroy(&attributes) }
-            // Same descriptor isolation as the command itself: only the
-            // descriptors set up below survive into the supervisor.
             try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)), context: "unable to configure supervisor process group")
             try check(posix_spawnattr_setpgroup(&attributes, 0), context: "unable to configure supervisor process group leader")
 
