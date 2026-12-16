@@ -15,7 +15,7 @@ Pinchos is a pure SwiftPM macOS 14+ arm64 menu-bar AppKit app.
 Keep `Sources/PinchosCore` UI-free and `Sources/pinchos` as the AppKit wiring layer.
 Do not add an Xcode project, a root `package.json`, or speculative subsystems.
 
-User commands stay under the existing `CommandExecutionPolicy` and spawn isolation rules in `AGENTS.md`.
+User commands stay under the existing `CommandExecutionPolicy` in `AGENTS.md` and the spawn isolation rules in `docs/pinchos/runtime.md`.
 Do not add public shell, environment, or working-directory keys.
 Do not inherit `SSH_AUTH_SOCK`, let doctor execute commands, or print secret or environment dumps.
 
