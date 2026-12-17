@@ -38,6 +38,35 @@ private actor InstantSourceRunner: CommandSourceRunner {
     }
 }
 
+private actor FailingSourceRunner: CommandSourceRunner {
+    private(set) var runCount = 0
+    private var lastExecution: CommandExecution?
+
+    func runIfIdle() async -> CommandRunOutcome {
+        runCount += 1
+        let execution = CommandExecution(
+            terminalReason: .exited(code: 1),
+            stdout: "",
+            stderr: "simulated failure\n",
+            stdoutBytesRead: 0,
+            stderrBytesRead: 18,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            duration: 0
+        )
+        lastExecution = execution
+        return .completed(execution)
+    }
+
+    func awaitSettledExecution() async -> CommandExecution? { lastExecution }
+
+    func cancelActive() async {}
+
+    func snapshot() async -> CommandRunnerSnapshot {
+        CommandRunnerSnapshot(isRunning: false, lastExecution: lastExecution, skippedRefreshes: 0)
+    }
+}
+
 /// Holds callers until opened and counts arrivals. With `holdsFirstOnly`,
 /// only the first arrival waits; later ones pass straight through.
 private actor RefreshTailLatch {
@@ -113,7 +142,7 @@ private actor OrderedOutputRunner: CommandSourceRunner {
     }
 }
 
-private final class TestItemClock: @unchecked Sendable {
+private final class TestItemClock: CommandSourceClock, @unchecked Sendable {
     var date: Date
 
     init(_ date: Date = Date(timeIntervalSince1970: 1_700_000_000)) {
@@ -806,9 +835,22 @@ final class ManagedItemRefreshTests: XCTestCase {
 
     @MainActor
     func testQueuedFailingRefreshDoesNotRetryOnReopenUntilCadenceAfterSettlement() async throws {
-        let log = path("queued-fail.log")
         let clock = TestItemClock()
         let scheduler = CommandScheduler(maxActiveSessions: 1)
+        let sourceRegistry = CommandSourceRegistry()
+        let runner = FailingSourceRunner()
+        let command = "queued-failing-row"
+        let lease = sourceRegistry.acquire(
+            configuration: CommandSourceConfiguration(
+                command: command,
+                timeout: ItemConfig.defaultTimeout,
+                refreshPolicy: .scheduled(60),
+                staleAfter: 60
+            ),
+            scheduler: scheduler,
+            clock: clock,
+            runner: runner
+        )
         try await scheduler.acquirePermit()
         let item = makeItem(
             config: ItemConfig(
@@ -817,13 +859,15 @@ final class ManagedItemRefreshTests: XCTestCase {
                 interval: .manual,
                 menu: [MenuRowConfig(
                     label: "Broken",
-                    run: "printf 'x\\n' >> '\(log.path)'; exit 1",
+                    run: command,
                     cache: 60
                 )]
             ),
             clock: clock,
-            scheduler: scheduler
+            scheduler: scheduler,
+            sourceRegistry: sourceRegistry
         )
+        sourceRegistry.release(lease)
 
         _ = item.menuRowValue(at: 0)
         let queued = await waitUntil { await scheduler.diagnostics().queuedSessions == 1 }
@@ -831,16 +875,20 @@ final class ManagedItemRefreshTests: XCTestCase {
 
         clock.date = clock.date.addingTimeInterval(CommandSource.retryInterval + 5)
         await scheduler.releasePermit()
-        let first = await waitUntil { self.lineCount(log) == 1 }
-        XCTAssertTrue(first)
+        let first = await waitUntil { await runner.runCount == 1 }
+        XCTAssertTrue(first, "queued menu refresh did not run after the scheduler permit was released")
         let idle = await waitForMenuRowIdle(item)
         XCTAssertTrue(idle)
+        let settled = item.menuRowCachedValueForTesting(at: 0)
+        XCTAssertEqual(settled?.state, .error)
+        XCTAssertEqual(settled?.lastAttemptedAt, clock.date)
 
         for _ in 0..<8 {
             _ = item.menuRowValue(at: 0)
         }
+        let runCountAfterReopens = await runner.runCount
         XCTAssertEqual(
-            lineCount(log),
+            runCountAfterReopens,
             1,
             "reopens after a queued failure retried before the cadence from settlement"
         )
@@ -848,8 +896,11 @@ final class ManagedItemRefreshTests: XCTestCase {
 
         clock.date = clock.date.addingTimeInterval(CommandSource.retryInterval)
         _ = item.menuRowValue(at: 0)
-        let retried = await waitUntil { self.lineCount(log) == 2 }
+        let retried = await waitUntil { await runner.runCount == 2 }
         XCTAssertTrue(retried, "automatic retry did not run after the cadence from settlement")
+        let retryIdle = await waitForMenuRowIdle(item)
+        XCTAssertTrue(retryIdle)
+        XCTAssertEqual(item.menuRowCachedValueForTesting(at: 0)?.settledRevision, 2)
     }
 
     @MainActor
