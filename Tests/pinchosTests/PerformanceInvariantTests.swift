@@ -30,7 +30,8 @@ final class HeadlessManagedItemFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         let item = ManagedItem(
             config: config,
@@ -38,7 +39,7 @@ final class HeadlessManagedItemFactory: ManagedItemFactory {
             initiallyVisible: initiallyVisible,
             scheduler: scheduler,
             sourceRegistry: sourceRegistry,
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         created.append(item)
         return item
@@ -349,7 +350,7 @@ final class PerformanceInvariantTests: XCTestCase {
             scheduler: scheduler,
             sourceRegistry: factory.sourceRegistry,
             now: { clock.now() },
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in await item.tearDown() }
 
@@ -450,7 +451,7 @@ final class PerformanceInvariantTests: XCTestCase {
             initiallyVisible: false,
             scheduler: scheduler,
             now: { clock.now() },
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in await item.tearDown() }
 

@@ -8,15 +8,15 @@ protocol StatusItemMenuDelegate: AnyObject {
 
 @MainActor
 protocol StatusItemHost: AnyObject {
-    func makeStatusItem() -> NSStatusItem?
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem?
     func removeStatusItem(_ statusItem: NSStatusItem)
     func present(menu: NSMenu, on statusItem: NSStatusItem)
 }
 
 @MainActor
 private final class SystemStatusItemHost: StatusItemHost {
-    func makeStatusItem() -> NSStatusItem? {
-        NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? {
+        SystemStatusBar.makeStatusItem(placement: placement)
     }
 
     func removeStatusItem(_ statusItem: NSStatusItem) {
@@ -38,6 +38,10 @@ protocol ManagedItemLifecycle: AnyObject {
     var iconDiagnosticNote: String? { get }
     var isVisible: Bool { get }
     func owns(statusItem: NSStatusItem) -> Bool
+    /// The status item's frame in the menu bar, or nil while it has none to
+    /// judge. See `StatusItemController.verifyBlock`.
+    var statusItemFrame: CGRect? { get }
+    func relocateStatusItem(to placement: StatusItemPlacement)
     func activate()
     func setStatusItemVisible(_ visible: Bool)
     func prepareUpdate(config: ItemConfig, deadline: ContinuousClock.Instant) async
@@ -65,6 +69,10 @@ protocol ManagedItemLifecycle: AnyObject {
 
 extension ManagedItemLifecycle {
     var menuRows: [MenuRowConfig] { config.menu }
+
+    var statusItemFrame: CGRect? { nil }
+
+    func relocateStatusItem(to placement: StatusItemPlacement) {}
 
     func menuRowValue(at index: Int) -> String? {
         guard menuRows.indices.contains(index) else { return nil }
@@ -104,11 +112,13 @@ extension ManagedItemLifecycle {
 
 @MainActor
 protocol ManagedItemFactory: AnyObject {
-    /// Every configured item owns its own status-item slot.
+    /// Every configured item owns its own status-item slot, created at
+    /// `placement` so the items form one block (see `StatusItemBlockPlan`).
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle
 }
 
@@ -127,14 +137,16 @@ private final class DefaultManagedItemFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         return ManagedItem(
             config: config,
             menuDelegate: menuDelegate,
             initiallyVisible: initiallyVisible,
             scheduler: scheduler,
-            sourceRegistry: sourceRegistry
+            sourceRegistry: sourceRegistry,
+            placement: placement
         )
     }
 }
@@ -246,14 +258,37 @@ final class StatusItemController: StatusItemMenuDelegate {
     private let onReload: () -> Void
     private var lifecycleTail: Task<Void, Never>?
     private var lifecycleGeneration = 0
+    /// Hands every status item its place in the one contiguous Pinchos
+    /// block. Its generation is persisted because macOS keeps a dragged
+    /// item's position under its name across launches.
+    private var blockPlan: StatusItemBlockPlan
+    private let blockGenerationStore: UserDefaults
+    private let isPointerDown: () -> Bool
+    private let blockCheckDelay: Duration
+    private var blockCheckTask: Task<Void, Never>?
+    private var windowMoveObserver: NSObjectProtocol?
+    /// Set once a regather has been tried and cleared when the block is next
+    /// seen contiguous, so a block macOS will not keep together is regathered
+    /// once rather than in a loop.
+    private var blockRegatherAttempted = false
+    private static let blockGenerationKey = "PinchosStatusItemBlockGeneration"
 
     init(
         configPath: String,
         onReload: @escaping () -> Void,
         itemFactory: (any ManagedItemFactory)? = nil,
         scheduler: CommandScheduler? = nil,
-        statusItemHost: (any StatusItemHost)? = nil
+        statusItemHost: (any StatusItemHost)? = nil,
+        blockGenerationStore: UserDefaults = .standard,
+        isPointerDown: @escaping () -> Bool = { NSEvent.pressedMouseButtons != 0 },
+        blockCheckDelay: Duration = .milliseconds(500)
     ) {
+        self.blockGenerationStore = blockGenerationStore
+        self.blockPlan = StatusItemBlockPlan(
+            generation: blockGenerationStore.integer(forKey: Self.blockGenerationKey)
+        )
+        self.isPointerDown = isPointerDown
+        self.blockCheckDelay = blockCheckDelay
         let resolvedScheduler = scheduler ?? CommandScheduler()
         self.scheduler = resolvedScheduler
         let resolvedSourceRegistry = CommandSourceRegistry()
@@ -265,6 +300,22 @@ final class StatusItemController: StatusItemMenuDelegate {
         )
         self.configPath = configPath
         self.onReload = onReload
+        // A status item's window moves when it is dragged, and when anything
+        // to its right changes width or arrives, so every way the block can
+        // come apart shows up here.
+        windowMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleBlockCheck() }
+        }
+    }
+
+    deinit {
+        if let windowMoveObserver {
+            NotificationCenter.default.removeObserver(windowMoveObserver)
+        }
     }
 
     func apply(config: PinchosConfig) async {
@@ -287,6 +338,71 @@ final class StatusItemController: StatusItemMenuDelegate {
             await apply(diff: diff, config: config)
         }
         synchronizeCollapsedVisibility()
+        scheduleBlockCheck()
+    }
+
+    private func scheduleBlockCheck() {
+        blockCheckTask?.cancel()
+        blockCheckTask = Task { @MainActor [weak self, blockCheckDelay] in
+            try? await Task.sleep(for: blockCheckDelay)
+            guard !Task.isCancelled else { return }
+            await self?.verifyBlock()
+        }
+    }
+
+    /// Regathers the block when its items are no longer adjacent and in
+    /// declaration order, as after a Command-drag. Queued behind any reload
+    /// so it never relocates items a lifecycle operation is mid-way through
+    /// replacing.
+    func verifyBlock() async {
+        await enqueueLifecycleOperation { [weak self] in
+            self?.verifyBlockNow()
+        }
+    }
+
+    private func verifyBlockNow() {
+        guard barPresentation == .expanded else { return }
+        if isPointerDown() {
+            // Mid-drag: judge the block once the pointer is released.
+            scheduleBlockCheck()
+            return
+        }
+        var frames: [CGRect] = []
+        if let warningItem, recoveryState.isVisible {
+            guard let frame = warningItem.menuBarFrame else { return }
+            frames.append(frame)
+        }
+        for name in order {
+            guard let item = items[name], item.isVisible else { continue }
+            guard let frame = item.statusItemFrame else { return }
+            frames.append(frame)
+        }
+        if StatusItemBlockPlan.isContiguous(frames) {
+            blockRegatherAttempted = false
+            return
+        }
+        guard !blockRegatherAttempted else { return }
+        blockRegatherAttempted = true
+        regatherBlock()
+    }
+
+    private func regatherBlock() {
+        blockPlan.advanceGeneration()
+        blockGenerationStore.set(blockPlan.generation, forKey: Self.blockGenerationKey)
+        FileHandle.standardError.write(Data(
+            "pinchos: menu bar items were separated; regathering them (block generation \(blockPlan.generation))\n".utf8
+        ))
+        let placements = blockPlan.placeItems(order)
+        for (name, placement) in zip(order, placements) {
+            items[name]?.relocateStatusItem(to: placement)
+        }
+        if let warningItem {
+            statusItemHost.removeStatusItem(warningItem)
+            self.warningItem = nil
+            updateRecoveryItem()
+        }
+        menuGeneration += 1
+        scheduleBlockCheck()
     }
 
     func showParseError(_ description: String) async {
@@ -330,11 +446,13 @@ final class StatusItemController: StatusItemMenuDelegate {
     private func updateRecoveryItem() {
         guard recoveryState.isVisible else { return }
         if barPresentation == .collapsed {
-            warningItem?.isVisible = false
+            warningItem?.setVisible(false, at: blockPlan.recoveryPlacement)
             return
         }
         if warningItem == nil {
-            guard let statusItem = statusItemHost.makeStatusItem() else { return }
+            guard let statusItem = statusItemHost.makeStatusItem(placement: blockPlan.recoveryPlacement) else {
+                return
+            }
             statusItem.button?.target = self
             statusItem.button?.action = #selector(handleWarningClick)
             statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -395,11 +513,18 @@ final class StatusItemController: StatusItemMenuDelegate {
                 group.addTask { @MainActor in await item.prepareRemoval(deadline: deadline) }
             }
         }
-        // NSStatusBar grows its collection from the right-side anchor toward
-        // the left, so creating items in reverse declaration order makes the
-        // rendered menu bar read left-to-right like the TOML file.
-        let newItems = config.items.reversed().map {
-            itemFactory.make(config: $0, menuDelegate: self, initiallyVisible: false)
+        // The plan's positions make the menu bar read left-to-right like the
+        // TOML file. Creating in reverse declaration order gives the same
+        // result wherever a position is not honored, because NSStatusBar
+        // grows from the right-side anchor toward the left.
+        let placements = blockPlan.placeItems(config.items.map(\.name))
+        let newItems = zip(config.items, placements).reversed().map { itemConfig, placement in
+            itemFactory.make(
+                config: itemConfig,
+                menuDelegate: self,
+                initiallyVisible: false,
+                placement: placement
+            )
         }
 
         for item in oldItems {
@@ -419,11 +544,17 @@ final class StatusItemController: StatusItemMenuDelegate {
             return
         }
 
-        // Newly-created status items appear at the visual left edge. Reverse
-        // the desired added sequence so multiple prefix additions retain
-        // declaration order after AppKit inserts each one.
+        // An incremental add is always a prefix addition (anything else
+        // requires a native rebuild), so each added item takes the next place
+        // left of the block. Reverse the added sequence so several prefix
+        // additions keep declaration order.
         let addedItems = diff.added.reversed().map {
-            itemFactory.make(config: $0, menuDelegate: self, initiallyVisible: false)
+            itemFactory.make(
+                config: $0,
+                menuDelegate: self,
+                initiallyVisible: false,
+                placement: blockPlan.placeLeadingItem($0.name)
+            )
         }
 
         // Quiescing and cancellation for every changed and removed item is
@@ -475,6 +606,8 @@ final class StatusItemController: StatusItemMenuDelegate {
                 group.addTask { @MainActor in await item.tearDown(deadline: deadline) }
             }
         }
+        blockCheckTask?.cancel()
+        blockCheckTask = nil
         items.removeAll()
         order.removeAll()
         clearWarningItem()
@@ -507,14 +640,14 @@ final class StatusItemController: StatusItemMenuDelegate {
 
     private func synchronizeCollapsedVisibility() {
         guard barPresentation == .collapsed else { return }
-        warningItem?.isVisible = false
+        warningItem?.setVisible(false, at: blockPlan.recoveryPlacement)
         for item in items.values {
             item.setStatusItemVisible(false)
         }
     }
 
     private func restoreExpandedVisibility() {
-        warningItem?.isVisible = recoveryState.isVisible
+        warningItem?.setVisible(recoveryState.isVisible, at: blockPlan.recoveryPlacement)
         for item in items.values {
             item.setStatusItemVisible(true)
         }
@@ -536,7 +669,9 @@ final class StatusItemController: StatusItemMenuDelegate {
     }
 
     private func installCollapsedStatusItem() -> Bool {
-        guard collapsedStatusItem == nil, let statusItem = statusItemHost.makeStatusItem() else {
+        guard collapsedStatusItem == nil,
+              let statusItem = statusItemHost.makeStatusItem(placement: blockPlan.collapsedTrayPlacement)
+        else {
             return collapsedStatusItem != nil
         }
         let image = Self.collapsedTrayIcon()

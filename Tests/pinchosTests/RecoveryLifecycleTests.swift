@@ -52,7 +52,7 @@ final class RecoveryLifecycleTests: XCTestCase {
             scheduler: scheduler,
             sourceRegistry: sourceRegistry,
             now: now,
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
     }
 
@@ -770,7 +770,7 @@ final class RecoveryLifecycleTests: XCTestCase {
             initiallyVisible: false,
             scheduler: CommandScheduler(),
             iconRenderer: renderer,
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in
             await item.tearDown()
@@ -806,7 +806,7 @@ final class RecoveryLifecycleTests: XCTestCase {
             initiallyVisible: false,
             scheduler: CommandScheduler(),
             iconRenderer: renderer,
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in
             await item.tearDown()
@@ -844,7 +844,7 @@ final class RecoveryLifecycleTests: XCTestCase {
             initiallyVisible: false,
             scheduler: scheduler,
             iconRenderer: renderer,
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in
             await item.tearDown()
@@ -1698,7 +1698,7 @@ private actor CancellationRoleTracker {
 private final class RecoveryStatusItemHost: StatusItemHost {
     private(set) var live: [NSStatusItem] = []
 
-    func makeStatusItem() -> NSStatusItem? {
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         live.append(item)
         return item

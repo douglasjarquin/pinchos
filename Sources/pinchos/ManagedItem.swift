@@ -13,7 +13,9 @@ private final class ManagedItemSourceClock: CommandSourceClock, @unchecked Senda
 
 @MainActor
 final class ManagedItem: ManagedItemLifecycle {
-    let statusItem: NSStatusItem?
+    private(set) var statusItem: NSStatusItem?
+    private var placement: StatusItemPlacement?
+    private let statusItemFactory: @MainActor (StatusItemPlacement?) -> NSStatusItem?
     private(set) var renderedTitle: String
     private(set) var renderedButtonTitle: String = ""
     private(set) var isVisible = true
@@ -167,9 +169,8 @@ final class ManagedItem: ManagedItemLifecycle {
         sourceRegistry: CommandSourceRegistry = CommandSourceRegistry(),
         now: @escaping () -> Date = Date.init,
         iconRenderer: StatusItemIconRenderer = .system,
-        statusItemFactory: @escaping () -> NSStatusItem? = {
-            NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        }
+        placement: StatusItemPlacement? = nil,
+        statusItemFactory: @escaping @MainActor (StatusItemPlacement?) -> NSStatusItem? = SystemStatusBar.makeStatusItem
     ) {
         let commandConfig = config
         self.commandConfig = commandConfig
@@ -204,13 +205,8 @@ final class ManagedItem: ManagedItemLifecycle {
         )
         self.menuRowSourceLeases = rowLeases
         self.menuRowSources = rowLeases.mapValues(\.source)
-        let statusItem = statusItemFactory()
-        self.statusItem = statusItem
-        statusItem?.button?.target = self
-        statusItem?.button?.action = #selector(handleClick)
-        statusItem?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        applyIcon()
-        applyDisplayedTitle()
+        self.statusItemFactory = statusItemFactory
+        installStatusItem(placement: placement)
         setVisibility(initiallyVisible)
         if initiallyVisible {
             startTimer()
@@ -227,7 +223,32 @@ final class ManagedItem: ManagedItemLifecycle {
 
     func setStatusItemVisible(_ visible: Bool) {
         statusItemSuppressed = !visible
-        statusItem?.isVisible = visible && isVisible
+        statusItem?.setVisible(visible && isVisible, at: placement)
+    }
+
+    var statusItemFrame: CGRect? { statusItem?.menuBarFrame }
+
+    /// Swaps only the native status item for one at `placement`. The value,
+    /// runners, and schedule are untouched, so the item reappears with what
+    /// it was already showing.
+    func relocateStatusItem(to placement: StatusItemPlacement) {
+        guard !isRetired else { return }
+        if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+        }
+        installStatusItem(placement: placement)
+        statusItem?.setVisible(isVisible && !statusItemSuppressed, at: placement)
+    }
+
+    private func installStatusItem(placement: StatusItemPlacement?) {
+        let statusItem = statusItemFactory(placement)
+        self.statusItem = statusItem
+        self.placement = placement
+        statusItem?.button?.target = self
+        statusItem?.button?.action = #selector(handleClick)
+        statusItem?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        applyIcon()
+        applyDisplayedTitle()
     }
 
     func owns(statusItem: NSStatusItem) -> Bool {
@@ -1251,7 +1272,7 @@ final class ManagedItem: ManagedItemLifecycle {
 
     private func setVisibility(_ visible: Bool) {
         isVisible = visible
-        statusItem?.isVisible = visible && !statusItemSuppressed
+        statusItem?.setVisible(visible && !statusItemSuppressed, at: placement)
     }
 }
 

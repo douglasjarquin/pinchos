@@ -140,6 +140,21 @@ Malformed configuration leaves the last known-good items running and exposes rec
 Create Example Config is offered only when the file is missing.
 CLI `init`, `validate`, `doctor`, and `run` never delete or overwrite an existing file; repair it in place as documented in [cli.md](cli.md).
 
+## Menu bar placement
+
+Every Pinchos status item belongs to one contiguous block, in declaration order, at the left end of the menu bar's status area.
+macOS files each item's position under its autosave name and takes the position from the app only while it has none of its own saved for that name.
+Pinchos therefore names each item for its id and gives the block tightly spaced positions above any other app's (`StatusItemBlockPlan`).
+macOS discards that position whenever an item is hidden or removed, so Pinchos writes it again each time an item is shown, including after Expand.
+
+After every reload, and whenever one of its status item windows moves, Pinchos checks that the items still abut in declaration order.
+A Command-drag, or another app's item landing inside the block, fails that check once the pointer is released.
+Pinchos then recreates only the native status items under a new block generation, with unused names and a new position range; values, schedules, and running commands are untouched.
+It logs one line to stderr and stores the generation in its defaults as `PinchosStatusItemBlockGeneration`.
+If the items are still apart after that, Pinchos leaves them alone until it next sees the block together, so it never regathers in a loop.
+
+The block cannot be moved elsewhere in the menu bar, and the check is skipped while the bar is collapsed or an item has no on-screen frame.
+
 ## Removed development syntax
 
 The 0.1 release is intentionally breaking because the earlier development schema never shipped.

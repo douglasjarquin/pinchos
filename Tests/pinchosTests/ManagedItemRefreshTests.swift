@@ -225,7 +225,7 @@ final class ManagedItemRefreshTests: XCTestCase {
             scheduler: scheduler,
             sourceRegistry: sourceRegistry,
             now: { clock.now() },
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in
             await item.tearDown()

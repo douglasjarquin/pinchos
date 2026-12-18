@@ -111,7 +111,8 @@ private final class AccessibilityFakeFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         let item = AccessibilityFakeItem(config: config)
         created.append(item)
@@ -126,7 +127,7 @@ private final class AccessibilityMenuDelegate: StatusItemMenuDelegate {
 
 @MainActor
 private final class AccessibilityStatusItemHost: StatusItemHost {
-    func makeStatusItem() -> NSStatusItem? { NSStatusItem() }
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? { NSStatusItem() }
     func removeStatusItem(_ statusItem: NSStatusItem) { statusItem.menu = nil }
     func present(menu: NSMenu, on statusItem: NSStatusItem) {}
 }
@@ -379,7 +380,7 @@ final class MenuAccessibilityTests: XCTestCase {
             menuDelegate: AccessibilityMenuDelegate(),
             initiallyVisible: false,
             scheduler: CommandScheduler(),
-            statusItemFactory: {
+            statusItemFactory: { _ in
                 NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             }
         )
@@ -402,7 +403,7 @@ final class MenuAccessibilityTests: XCTestCase {
             menuDelegate: AccessibilityMenuDelegate(),
             initiallyVisible: false,
             scheduler: CommandScheduler(),
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in await item.tearDown() }
         item.activate()
@@ -420,7 +421,7 @@ final class MenuAccessibilityTests: XCTestCase {
             menuDelegate: AccessibilityMenuDelegate(),
             initiallyVisible: false,
             scheduler: CommandScheduler(),
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in await item.tearDown() }
         item.activate()

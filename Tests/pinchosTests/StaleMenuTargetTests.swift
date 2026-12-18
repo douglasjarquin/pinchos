@@ -164,7 +164,8 @@ private final class RecordingItemFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         let item = ManagedItem(
             config: config,
@@ -180,7 +181,7 @@ private final class RecordingItemFactory: ManagedItemFactory {
 
 @MainActor
 private final class DetachedStatusItemHost: StatusItemHost {
-    func makeStatusItem() -> NSStatusItem? { NSStatusItem() }
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? { NSStatusItem() }
     func removeStatusItem(_ item: NSStatusItem) { item.menu = nil }
     func present(menu: NSMenu, on statusItem: NSStatusItem) {}
 }

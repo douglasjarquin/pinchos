@@ -78,7 +78,7 @@ final class ManagedItemLifecycleTests: XCTestCase {
             initiallyVisible: false,
             scheduler: CommandScheduler(),
             sourceRegistry: sourceRegistry,
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in
             await item.tearDown()

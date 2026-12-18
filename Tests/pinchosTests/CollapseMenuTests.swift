@@ -141,7 +141,8 @@ private final class CollapseFakeFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         let item = CollapseFakeItem(config: config)
         created.append(item)
@@ -155,7 +156,7 @@ private final class CollapseFakeStatusItemHost: StatusItemHost {
     private(set) var removed = 0
     private(set) var presented = 0
 
-    func makeStatusItem() -> NSStatusItem? {
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? {
         created += 1
         return NSStatusItem()
     }
