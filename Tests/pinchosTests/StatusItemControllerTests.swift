@@ -13,6 +13,9 @@ private final class FakeManagedItem: ManagedItemLifecycle {
     private(set) var isVisible: Bool
     let initiallyVisible: Bool
     let ownedStatusItem: NSStatusItem?
+    private(set) var placement: StatusItemPlacement
+    private(set) var relocationCount = 0
+    var statusItemFrame: CGRect?
     var runtimeSnapshotValue: ItemRuntimeSnapshot?
     var menuRowSnapshotValues: [CommandRunnerSnapshot?] = []
     var menuRowRuntimeSnapshotValues: [Int: ItemRuntimeSnapshot] = [:]
@@ -35,8 +38,10 @@ private final class FakeManagedItem: ManagedItemLifecycle {
         config: ItemConfig,
         eventLog: EventLog,
         initiallyVisible: Bool,
-        ownedStatusItem: NSStatusItem?
+        ownedStatusItem: NSStatusItem?,
+        placement: StatusItemPlacement
     ) {
+        self.placement = placement
         self.config = config
         self.eventLog = eventLog
         self.initiallyVisible = initiallyVisible
@@ -47,6 +52,11 @@ private final class FakeManagedItem: ManagedItemLifecycle {
 
     func owns(statusItem: NSStatusItem) -> Bool {
         ownedStatusItem === statusItem
+    }
+
+    func relocateStatusItem(to placement: StatusItemPlacement) {
+        self.placement = placement
+        relocationCount += 1
     }
 
     func activate() {
@@ -222,7 +232,7 @@ private final class EventLog {
 private final class FakeStatusItemHost: StatusItemHost {
     private(set) var presented = 0
 
-    func makeStatusItem() -> NSStatusItem? { NSStatusItem() }
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? { NSStatusItem() }
     func removeStatusItem(_ statusItem: NSStatusItem) {}
     func present(menu: NSMenu, on statusItem: NSStatusItem) {
         presented += 1
@@ -238,13 +248,15 @@ private final class FakeManagedItemFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         let item = FakeManagedItem(
             config: config,
             eventLog: eventLog,
             initiallyVisible: initiallyVisible,
-            ownedStatusItem: statusItemToOwn
+            ownedStatusItem: statusItemToOwn,
+            placement: placement
         )
         statusItemToOwn = nil
         created.append(item)
@@ -270,6 +282,157 @@ final class StatusItemControllerTests: XCTestCase {
             itemFactory: factory,
             statusItemHost: statusItemHost
         )
+    }
+
+    private func makeBlockController(
+        factory: FakeManagedItemFactory,
+        pointerDown: @escaping () -> Bool = { false }
+    ) -> (StatusItemController, UserDefaults) {
+        let suite = "pinchos-block-tests-\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        addTeardownBlock { store.removePersistentDomain(forName: suite) }
+        let controller = StatusItemController(
+            configPath: "/tmp/pinchos-test.toml",
+            onReload: {},
+            itemFactory: factory,
+            statusItemHost: FakeStatusItemHost(),
+            blockGenerationStore: store,
+            isPointerDown: pointerDown,
+            // Tests drive `verifyBlock` themselves.
+            blockCheckDelay: .seconds(3600)
+        )
+        addTeardownBlock { @MainActor in await controller.shutdown() }
+        return (controller, store)
+    }
+
+    private func layOut(_ items: [FakeManagedItem], gapAfterFirst: CGFloat = 0) {
+        var x: CGFloat = 100
+        for (index, item) in items.enumerated() {
+            item.statusItemFrame = CGRect(x: x, y: 0, width: 40, height: 24)
+            x += 40 + (index == 0 ? gapAfterFirst : 0)
+        }
+    }
+
+    private func byName(_ factory: FakeManagedItemFactory, _ names: [String]) -> [FakeManagedItem] {
+        names.map { name in factory.created.last { $0.config.name == name }! }
+    }
+
+    func testItemsArePlacedAsOneBlockInDeclarationOrder() async {
+        let factory = FakeManagedItemFactory()
+        let (controller, _) = makeBlockController(factory: factory)
+
+        await controller.apply(config: PinchosConfig(items: [item("alpha"), item("beta"), item("gamma")]))
+        var positions = byName(factory, ["alpha", "beta", "gamma"]).map(\.placement.preferredPosition)
+        XCTAssertEqual(positions, positions.sorted(by: >))
+        XCTAssertEqual(Set(positions).count, 3)
+        XCTAssertEqual(
+            byName(factory, ["alpha", "beta", "gamma"]).map(\.placement.autosaveName),
+            ["pinchos.g0.item.alpha", "pinchos.g0.item.beta", "pinchos.g0.item.gamma"]
+        )
+
+        // A prefix addition is applied incrementally and must still land left
+        // of the items that were kept.
+        await controller.apply(config: PinchosConfig(
+            items: [item("first"), item("second"), item("alpha"), item("beta"), item("gamma")]
+        ))
+        XCTAssertEqual(factory.created.count, 5, "kept items are not recreated")
+        positions = byName(factory, ["first", "second", "alpha", "beta", "gamma"]).map(\.placement.preferredPosition)
+        XCTAssertEqual(positions, positions.sorted(by: >))
+        XCTAssertEqual(Set(positions).count, 5)
+    }
+
+    func testSeparatedBlockIsRegatheredUnderANewGeneration() async {
+        let factory = FakeManagedItemFactory()
+        let (controller, store) = makeBlockController(factory: factory)
+        await controller.apply(config: PinchosConfig(items: [item("alpha"), item("beta"), item("gamma")]))
+        let items = byName(factory, ["alpha", "beta", "gamma"])
+
+        layOut(items)
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [0, 0, 0], "a contiguous block is left alone")
+
+        layOut(items, gapAfterFirst: 60)
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [1, 1, 1])
+        XCTAssertEqual(
+            items.map(\.placement.autosaveName),
+            ["pinchos.g1.item.alpha", "pinchos.g1.item.beta", "pinchos.g1.item.gamma"]
+        )
+        let positions = items.map(\.placement.preferredPosition)
+        XCTAssertEqual(positions, positions.sorted(by: >))
+        XCTAssertEqual(store.integer(forKey: "PinchosStatusItemBlockGeneration"), 1)
+        XCTAssertEqual(factory.created.count, 3, "regathering moves status items, not managed items")
+    }
+
+    func testRegatherIsNotRepeatedUntilTheBlockHasBeenSeenTogetherAgain() async {
+        let factory = FakeManagedItemFactory()
+        let (controller, _) = makeBlockController(factory: factory)
+        await controller.apply(config: PinchosConfig(items: [item("alpha"), item("beta")]))
+        let items = byName(factory, ["alpha", "beta"])
+
+        layOut(items, gapAfterFirst: 60)
+        await controller.verifyBlock()
+        await controller.verifyBlock()
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [1, 1], "a block macOS keeps apart is not regathered in a loop")
+
+        layOut(items)
+        await controller.verifyBlock()
+        layOut(items, gapAfterFirst: 60)
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [2, 2])
+    }
+
+    func testOutOfOrderBlockIsRegathered() async {
+        let factory = FakeManagedItemFactory()
+        let (controller, _) = makeBlockController(factory: factory)
+        await controller.apply(config: PinchosConfig(items: [item("alpha"), item("beta")]))
+        let items = byName(factory, ["alpha", "beta"])
+
+        layOut(items.reversed())
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [1, 1])
+    }
+
+    func testBlockIsNotJudgedMidDragOrWithoutFrames() async {
+        let factory = FakeManagedItemFactory()
+        var pointerDown = true
+        let (controller, store) = makeBlockController(factory: factory, pointerDown: { pointerDown })
+        await controller.apply(config: PinchosConfig(items: [item("alpha"), item("beta")]))
+        let items = byName(factory, ["alpha", "beta"])
+
+        layOut(items, gapAfterFirst: 60)
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [0, 0], "the pointer is still down")
+
+        pointerDown = false
+        items[1].statusItemFrame = nil
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [0, 0], "an item with no frame cannot be judged")
+        XCTAssertEqual(store.integer(forKey: "PinchosStatusItemBlockGeneration"), 0)
+
+        layOut(items, gapAfterFirst: 60)
+        await controller.verifyBlock()
+        XCTAssertEqual(items.map(\.relocationCount), [1, 1])
+    }
+
+    func testPersistedGenerationIsUsedOnLaunch() async {
+        let factory = FakeManagedItemFactory()
+        let suite = "pinchos-block-tests-\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        addTeardownBlock { store.removePersistentDomain(forName: suite) }
+        store.set(7, forKey: "PinchosStatusItemBlockGeneration")
+        let controller = StatusItemController(
+            configPath: "/tmp/pinchos-test.toml",
+            onReload: {},
+            itemFactory: factory,
+            statusItemHost: FakeStatusItemHost(),
+            blockGenerationStore: store
+        )
+        addTeardownBlock { @MainActor in await controller.shutdown() }
+
+        await controller.apply(config: PinchosConfig(items: [item("alpha")]))
+        XCTAssertEqual(factory.created[0].placement.autosaveName, "pinchos.g7.item.alpha")
     }
 
     func testLifecycleMenuRendersGenericRowsWithoutExecutingCommands() async throws {

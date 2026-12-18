@@ -20,7 +20,9 @@ Setup for this example is in [example-setup.md](example-setup.md).
 The previous Codex Remainder default, with cached menu rows and `symbol = "terminal"`, is the opt-in snippet in [example-setup.md](example-setup.md#opt-in-codex-example).
 It needs Remainder on the fixed PATH and a Codex CLI login, and fails on a fresh Mac without those.
 
-Items appear in declaration order.
+Items appear in declaration order, left to right, as one contiguous block at the left end of the menu bar's status area.
+No other app's icon sits between two Pinchos items, and a Pinchos item dragged out of the block returns to it.
+See [runtime.md](runtime.md#menu-bar-placement).
 Item ids in `[item.<id>]` and `[[item.<id>.menu]]` may contain only `[A-Za-z0-9_-]`.
 
 Durations are a whole number plus `s`, `m`, or `h`, with a minimum of `1s`.

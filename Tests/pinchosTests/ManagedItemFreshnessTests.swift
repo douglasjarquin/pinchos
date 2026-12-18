@@ -69,7 +69,7 @@ final class ManagedItemFreshnessTests: XCTestCase {
             scheduler: scheduler,
             sourceRegistry: sourceRegistry,
             now: { clock.now() },
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         addTeardownBlock { @MainActor in
             await item.tearDown()
@@ -656,7 +656,8 @@ private final class FreshnessItemFactory: ManagedItemFactory {
     func make(
         config: ItemConfig,
         menuDelegate: StatusItemMenuDelegate,
-        initiallyVisible: Bool
+        initiallyVisible: Bool,
+        placement: StatusItemPlacement
     ) -> any ManagedItemLifecycle {
         let item = ManagedItem(
             config: config,
@@ -665,7 +666,7 @@ private final class FreshnessItemFactory: ManagedItemFactory {
             scheduler: scheduler,
             sourceRegistry: sourceRegistry,
             now: { self.clock.now() },
-            statusItemFactory: { nil }
+            statusItemFactory: { _ in nil }
         )
         created.append(item)
         return item
@@ -674,7 +675,7 @@ private final class FreshnessItemFactory: ManagedItemFactory {
 
 @MainActor
 private final class FreshnessStatusItemHost: StatusItemHost {
-    func makeStatusItem() -> NSStatusItem? { NSStatusItem() }
+    func makeStatusItem(placement: StatusItemPlacement?) -> NSStatusItem? { NSStatusItem() }
     func removeStatusItem(_ item: NSStatusItem) { item.menu = nil }
     func present(menu: NSMenu, on statusItem: NSStatusItem) {}
 }
