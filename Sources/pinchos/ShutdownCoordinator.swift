@@ -39,7 +39,7 @@ final class ShutdownCoordinator {
     private let onFinished: Completion?
     private let signalQueue = DispatchQueue(label: "com.pinchos.shutdown-signal")
     private var signalSources: [DispatchSourceSignal] = []
-    private var cleanupHandler: Cleanup
+    private let cleanupHandler: Cleanup
     private var cleanupTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var cleanupWaiters: [CheckedContinuation<Void, Never>] = []
@@ -102,10 +102,6 @@ final class ShutdownCoordinator {
             source.cancel()
         }
         signalSources.removeAll()
-    }
-
-    func setCleanup(_ cleanup: @escaping Cleanup) {
-        cleanupHandler = cleanup
     }
 
     func requestShutdown(reason: ShutdownReason) {
