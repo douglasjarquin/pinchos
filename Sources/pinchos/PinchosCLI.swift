@@ -44,7 +44,6 @@ final class CLICommandRunnerRegistry {
 }
 
 private enum CLIExitCode {
-    static let notEnabled: Int32 = 1
     static let usage: Int32 = 2
     static let config: Int32 = 3
     static let diagnostics: Int32 = 4
