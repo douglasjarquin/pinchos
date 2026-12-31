@@ -306,4 +306,31 @@ final class ReleaseWorkflowTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0, "\(executable) \(arguments): \(output)")
         return output
     }
+
+    func testCaskBumpInstructionsUseTappedCaskName() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let caskURL = repoRoot.appendingPathComponent("Casks/pinchos.rb")
+        let cask = try String(contentsOf: caskURL, encoding: .utf8)
+        for stale in [
+            "brew audit --cask Casks/pinchos.rb",
+            "brew style --cask Casks/pinchos.rb",
+            "brew install --cask Casks/pinchos.rb",
+        ] {
+            XCTAssertFalse(
+                cask.contains(stale),
+                "Casks/pinchos.rb prescribes broken direct-path command `\(stale)`; tap the repo and target `--cask pinchos` instead (see AGENTS.md)."
+            )
+        }
+        XCTAssertTrue(
+            cask.contains("brew audit --cask pinchos"),
+            "Casks/pinchos.rb bump instructions should document `brew audit --cask pinchos` inside a tap."
+        )
+        XCTAssertTrue(
+            cask.contains("brew style --cask pinchos"),
+            "Casks/pinchos.rb bump instructions should document `brew style --cask pinchos` inside a tap."
+        )
+    }
 }

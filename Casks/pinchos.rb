@@ -18,9 +18,10 @@
 #      hex digest below.
 #   3. Update `version` to X.Y.Z and `sha256` to that digest. `url` is
 #      derived from `version` and does not need manual edits.
-#   4. `brew audit --cask Casks/pinchos.rb` and `brew style --cask
-#      Casks/pinchos.rb`, then a real `brew install --cask Casks/pinchos.rb`
-#      smoke install.
+#   4. Tap the checkout via `file://` (or the GitHub tap URL above), run
+#      `brew trust douglasjarquin/pinchos`, then validate with
+#      `brew audit --cask pinchos`, `brew style --cask pinchos`, and a real
+#      `brew install --cask pinchos` smoke install.
 #
 # version/sha256 below are placeholders until the first signed v0.1.0
 # release exists - installing this cask before then fails checksum
