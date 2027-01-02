@@ -1403,6 +1403,38 @@ public actor CommandRunner {
 }
 
 public func lastTrimmedLine(of output: String) -> String {
+    let utf8 = output.utf8
+    if let result = utf8.withContiguousStorageIfAvailable({ buffer -> String in
+        var lineEnd = buffer.count
+        var lineEndIndex = utf8.endIndex
+        while lineEnd > 0 {
+            var lineStart = lineEnd
+            while lineStart > 0 {
+                let byte = buffer[lineStart - 1]
+                if byte == 0x0A || byte == 0x0D {
+                    break
+                }
+                lineStart -= 1
+            }
+            let lineStartIndex = utf8.index(lineEndIndex, offsetBy: lineStart - lineEnd)
+            if lineStart < lineEnd {
+                let trimmed = output[lineStartIndex..<lineEndIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            guard lineStart > 0 else { break }
+            var nextEnd = lineStart - 1
+            if buffer[nextEnd] == 0x0A, nextEnd > 0, buffer[nextEnd - 1] == 0x0D {
+                nextEnd -= 1
+            }
+            lineEndIndex = utf8.index(lineStartIndex, offsetBy: nextEnd - lineStart)
+            lineEnd = nextEnd
+        }
+        return ""
+    }) {
+        return result
+    }
     let lines = DiagnosticPreviewFormatter.normalizedLines(of: output)
     for line in lines.reversed() {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
