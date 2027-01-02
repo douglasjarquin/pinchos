@@ -125,21 +125,25 @@ public enum DiagnosticPreviewFormatter {
         guard !text.isEmpty else { return DiagnosticPreview(text: text, isTruncated: false) }
 
         let totalByteCount = text.utf8.count
-        var lines = normalizedLines(of: text)
         // Only the single-visual-line (menu) contexts collapse a trailing
         // line terminator's otherwise-empty final segment: that mode is
         // already reformatting every line break into a visible separator,
         // so charging one of its (small) line budget/appending a trailing
         // separator for the near-universal "stdout ends in one newline"
         // case would be pure noise.
-        if limits.collapsesNewlines, lines.count > 1, let last = lines.last, last.isEmpty {
-            lines.removeLast()
-        }
-        let totalLineCount = lines.count
+        let scanned = scanPrefixLines(
+            of: text,
+            maxLines: limits.maxLines,
+            collapsesNewlines: limits.collapsesNewlines
+        )
+        let totalLineCount = scanned.totalLines
 
-        let lineTruncated = lines.count > limits.maxLines
-        let sanitizedLines = lines.prefix(limits.maxLines).map(sanitizeLine)
-        let joined = sanitizedLines.joined(separator: limits.collapsesNewlines ? " \u{240A} " : "\n")
+        let lineTruncated = totalLineCount > limits.maxLines
+        let joined = sanitizeAndJoin(
+            scanned.lines,
+            separator: limits.collapsesNewlines ? " \u{240A} " : "\n",
+            maxUTF8Bytes: limits.maxUTF8Bytes
+        )
 
         let clusterCapped = capGraphemeClusters(joined, limit: limits.maxGraphemeClusters)
         let byteCapped = capUTF8Bytes(clusterCapped.text, limit: limits.maxUTF8Bytes)
@@ -185,6 +189,97 @@ public enum DiagnosticPreviewFormatter {
         }
         lines.append(text[lineStart..<text.endIndex])
         return lines
+    }
+
+    private static func scanPrefixLines(
+        of text: String,
+        maxLines: Int,
+        collapsesNewlines: Bool
+    ) -> (lines: [Substring], totalLines: Int) {
+        let utf8 = text.utf8
+        if let result = utf8.withContiguousStorageIfAvailable({ buffer -> ([Range<Int>], Int, Bool) in
+            var ranges: [Range<Int>] = []
+            ranges.reserveCapacity(maxLines)
+            let count = buffer.count
+            var i = 0
+            var lineStart = 0
+            var lineCount = 1
+            while i < count {
+                let byte = buffer[i]
+                if byte == 0x0A || byte == 0x0D {
+                    if ranges.count < maxLines {
+                        ranges.append(lineStart..<i)
+                    }
+                    i += 1
+                    if byte == 0x0D, i < count, buffer[i] == 0x0A {
+                        i += 1
+                    }
+                    lineStart = i
+                    lineCount += 1
+                } else {
+                    i += 1
+                }
+            }
+            if ranges.count < maxLines {
+                ranges.append(lineStart..<count)
+            }
+            return (ranges, lineCount, lineStart == count)
+        }) {
+            var (ranges, lineCount, trailingEmpty) = result
+            if collapsesNewlines, lineCount > 1, trailingEmpty {
+                lineCount -= 1
+                if ranges.count > lineCount {
+                    ranges.removeLast()
+                }
+            }
+            var lines: [Substring] = []
+            lines.reserveCapacity(ranges.count)
+            var cursor = utf8.startIndex
+            var cursorOffset = 0
+            for range in ranges {
+                let start = utf8.index(cursor, offsetBy: range.lowerBound - cursorOffset)
+                let end = utf8.index(start, offsetBy: range.upperBound - range.lowerBound)
+                lines.append(text[start..<end])
+                cursor = end
+                cursorOffset = range.upperBound
+            }
+            return (lines, lineCount)
+        }
+        var lines = normalizedLines(of: text)
+        if collapsesNewlines, lines.count > 1, let last = lines.last, last.isEmpty {
+            lines.removeLast()
+        }
+        return (Array(lines.prefix(maxLines)), lines.count)
+    }
+
+    private static func sanitizeAndJoin(
+        _ lines: [Substring],
+        separator: String,
+        maxUTF8Bytes: Int
+    ) -> String {
+        var result = String.UnicodeScalarView()
+        result.reserveCapacity(min(maxUTF8Bytes + 4, 256))
+        var byteCount = 0
+        for (index, line) in lines.enumerated() {
+            if index > 0 {
+                for scalar in separator.unicodeScalars {
+                    result.append(scalar)
+                    byteCount += scalar.utf8.count
+                }
+                if byteCount > maxUTF8Bytes {
+                    break
+                }
+            }
+            for scalar in line.unicodeScalars {
+                let sanitized = sanitizedScalar(scalar)
+                result.append(sanitized)
+                byteCount += sanitized.utf8.count
+                if byteCount > maxUTF8Bytes {
+                    return String(result)
+                }
+            }
+        }
+        return String(result)
     }
 
     /// Replaces NUL, other C0/C1 controls, and bidi format controls with a
@@ -236,15 +331,15 @@ public enum DiagnosticPreviewFormatter {
     /// cluster even when individual clusters are multiple bytes wide.
     private static func capUTF8Bytes(_ text: String, limit: Int) -> (text: String, isTruncated: Bool) {
         guard text.utf8.count > limit else { return (text, false) }
-        var result = ""
         var byteCount = 0
+        var endIndex = text.startIndex
         for character in text {
-            let characterByteCount = String(character).utf8.count
+            let characterByteCount = character.utf8.count
             guard byteCount + characterByteCount <= limit else { break }
-            result.append(character)
             byteCount += characterByteCount
+            endIndex = text.index(after: endIndex)
         }
-        return (result, true)
+        return (String(text[..<endIndex]), true)
     }
 
     private static func truncationMarker(totalBytes: Int, totalLines: Int) -> String {
